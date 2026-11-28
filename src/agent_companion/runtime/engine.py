@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, aclosing
 from dataclasses import dataclass, replace
+from itertools import islice
 import logging
 from sqlite3 import OperationalError
 from typing import Literal
@@ -123,6 +124,8 @@ class Runtime:
         self._instructions = instructions
         self._origin_options = {"model_origin": model_origin} if model_origin is not None else {}
         self._pending: deque[tuple[MessageDelivery, ...]] = deque()
+        self._supersede_model: Callable[[], None] | None = None
+        self._restart_from: int | None = None
         self._trigger: Callable[[], bool] | None = None
         self._trigger_retry_wake: asyncio.Event | None = None
         self._reply_commit_failed = False
@@ -156,6 +159,8 @@ class Runtime:
         loop = asyncio.get_running_loop()
         self._trigger = None  # 已经收到的消息优先于尚未运行的空转写唤醒。
         self._pending.append(batch)
+        if self._supersede_model is not None and any(item.voice_transcript for item in batch):
+            self._supersede_model()
         if self._trigger_retry_wake is not None:
             self._trigger_retry_wake.set()
         self._input_retry_requested = True
@@ -262,29 +267,34 @@ class Runtime:
             self._worker = None
             self._idle.set()
 
-    async def _record_head(self, run_id: str, *, start: bool = False) -> tuple[list[int], bool]:
-        batch = self._pending[0]
-        # 写入期间才到达的新输入，可以给这条队首再提供一次有界尝试；之前的入队不累积预算。
-        self._input_retry_requested = False
-        recorded = await self._record_input(batch, run_id, start=start)
-        # 确认整批写入或委派作废后才交还队首；失败时保留输入。
-        self._pending.popleft()
-        return recorded
+    def _has_pending_transcript(self, *, skip: int = 0) -> bool:
+        return any(item.voice_transcript for batch in islice(self._pending, skip, None) for item in batch)
 
-    async def _record_input(self, batch: tuple[MessageDelivery, ...], run_id: str, *,
-                            start: bool) -> tuple[list[int], bool]:
-        def append() -> tuple[list[int], bool]:
+    async def _record_pending(self, run_id: str, *, start: bool = False,
+                              allow_merge: bool = False) -> tuple[list[int], bool, bool]:
+        def append() -> tuple[list[int], bool, int, bool]:
+            # 每次安全尝试都判断转写是否已入队；没有转写时只写队首。
+            merged = allow_merge and self._has_pending_transcript()
+            batch_count = len(self._pending) if merged else 1
+            batch = tuple(item for batch in self._pending for item in batch) if merged else self._pending[0]
             if self.agent is not None:
-                return self.history.append_agent_inputs(self.agent.agent_id, run_id, batch, start=start)
-            ids = self.history.append(self.session_id, (item.message for item in batch), retryable_io=True)
-            return ids, start and bool(ids) and any(item.intent == "trigger" for item in batch)
+                ids, started = self.history.append_agent_inputs(self.agent.agent_id, run_id, batch, start=start)
+            else:
+                ids = self.history.append(self.session_id, (item.message for item in batch), retryable_io=True)
+                started = start and bool(ids) and any(item.intent == "trigger" for item in batch)
+            return ids, started, batch_count, merged
 
+        # 写入期间才到达的新输入可以再提供一次有界尝试；之前的入队不累积预算。
+        self._input_retry_requested = False
         try:
-            ids, started = await self._sqlite.write_input(append)
+            ids, started, batch_count, merged = await self._sqlite.write_input(append)
         except Exception as exc:
             raise _InputWriteFailed from exc
+        # 只移除本次事务已确认的批次。
+        for _ in range(batch_count):
+            self._pending.popleft()
         _LOG.debug("runtime input recorded; run=%s messages=%d", run_id if started or not start else None, len(ids))
-        return ids, started
+        return ids, started, merged
 
     async def _process(self, run_id: str, *, trigger: Callable[[], bool] | None) -> None:
         self.last_failure = None
@@ -294,10 +304,16 @@ class Runtime:
         result = None
         try:
             if trigger is None:
-                message_ids, recorded = await self._record_head(run_id, start=True)
+                restart_from = self._restart_from
+                message_ids, recorded, merged = await self._record_pending(
+                    run_id, start=True, allow_merge=restart_from is not None)
+                self._restart_from = None
                 if recorded:
-                    result = await self._run(run_id, message_ids[0])
+                    protected_from = restart_from if merged and restart_from is not None else message_ids[0]
+                    result = await self._run(run_id, protected_from)
             else:
+                self._restart_from = None
+
                 def can_start() -> bool:
                     # 窗口查询的失效回调可能同步提交消息；复核队列。
                     return self._idle_for_trigger() and trigger() and self._idle_for_trigger()
@@ -411,10 +427,16 @@ class Runtime:
             if not can_send():
                 return None
             prepared = first_context if index == 0 else None
-            if prepared is None:
+            while prepared is None:
+                pending_before_prepare = len(self._pending)
                 prepared = await self._prepare_run(run_id, protected_from, can_send=can_send, run_start=run_start)
-            if prepared is None:
-                return None
+                if prepared is None:
+                    return None
+                if self._has_pending_transcript(skip=pending_before_prepare):
+                    # 准备上下文可能等待读锁；先纳入期间到达的转写，再取新快照。
+                    while self._pending:
+                        await self._record_pending(run_id)
+                    prepared = None
             run_start = prepared.run_start
             result = await self._reply(
                 run_id, prepared, can_dispatch=can_dispatch_first if index == 0 else None)
@@ -437,7 +459,7 @@ class Runtime:
             if not can_send():
                 return None
             while self._pending:
-                await self._record_head(run_id)
+                await self._record_pending(run_id)
         return None
 
     async def _reply(self, run_id: str, prepared: PreparedContext, *,
@@ -494,6 +516,7 @@ class Runtime:
         delivery: asyncio.Task[Receipt] | None = None
         has_user_channel = self._channel is not None
         model_complete = False
+        superseded: asyncio.Future[None] = loop.create_future()
         reply_closed = False
         voice_incomplete = False
         input_tokens: int | None = None
@@ -522,21 +545,24 @@ class Runtime:
         def can_start_serial_tool() -> bool:
             # 工具拿锁可能先于 Runtime 汇合点恢复；直接检查投递任务的同步终态。
             # 汇合后也尊重投递超时等不完整结算。
-            return not (self._closed or voice_incomplete or voice_interrupted())
+            return not (self._closed or superseded.done() or voice_incomplete or voice_interrupted())
 
         def reply_write_failed() -> None:
             # 回复或工具结果写入失败；只作废唤醒，不动真实输入。
             self._reply_commit_failed = True
             self._trigger = None
 
-        def can_dispatch_tool() -> bool:
-            return accept_model_events and not self._closed and not voice_interrupted()
+        def can_accept_model_events() -> bool:
+            return accept_model_events and not (self._closed or superseded.done() or voice_interrupted())
 
         async def run_tool(call: ToolCall, context: ToolContext) -> bool:
             nonlocal silent_end_requested
             try:
-                result = await self._tools.execute(call, context, request_locks=request_locks,
-                                                   can_start_serial=can_start_serial_tool)
+                if superseded.done():
+                    result = TOOL_CANCELLED  # 调用已记录，处理器尚未开始。
+                else:
+                    result = await self._tools.execute(call, context, request_locks=request_locks,
+                                                       can_start_serial=can_start_serial_tool)
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise  # 未返回结果的工具维持原有取消行为。
@@ -600,12 +626,15 @@ class Runtime:
                     except ModelError as error:
                         return error
                     except StopAsyncIteration:
+                        if superseded.done():
+                            return False
                         if model_deadline_reached():
                             raise TimeoutError
+                        model_complete = True
                         return True
-                    # 即使回执与这一帧同时就绪，也不能发布它或启动新的工具。
+                    # 即使打断信号与这一帧同时就绪，也不能发布它或启动新的工具。
                     # 适配器在收到取消后吐出的迟到帧也一律丢弃。
-                    if not accept_model_events or voice_interrupted():
+                    if not can_accept_model_events():
                         reader_closing = True
                         disarm_model_deadlines()
                         return False
@@ -669,7 +698,7 @@ class Runtime:
                         def persist_call() -> bool:
                             nonlocal owns_reply
                             # SQLite 锁重试会让出事件循环。每次真正写入前都重新核对路由。
-                            if not can_dispatch_tool() or model_deadline_reached():
+                            if not can_accept_model_events() or model_deadline_reached():
                                 return False
                             if not owns_reply:
                                 ownership.enter_context(self.history.own_reply(info.reply_id))
@@ -690,7 +719,7 @@ class Runtime:
                             raise _ToolCallWriteFailed from None
                         if persisted:
                             accepted_calls[call.id] = call
-                        if not can_dispatch_tool():
+                        if not can_accept_model_events():
                             reader_closing = True
                             disarm_model_deadlines()
                             return False
@@ -712,7 +741,7 @@ class Runtime:
                 nonlocal trigger_preempted
                 if reader.cancelling() or owner.cancelling():
                     raise asyncio.CancelledError
-                if not accept_model_events or self._closed or voice_interrupted():
+                if not can_accept_model_events():
                     return False
                 if can_dispatch is not None:
                     trigger_preempted = not can_dispatch()
@@ -723,7 +752,7 @@ class Runtime:
                 return True
 
             def can_send_summary() -> bool:
-                if (self._closed or not accept_model_events or voice_interrupted()
+                if (not can_accept_model_events()
                         or (summary_deadline is not None and summary_deadline.expired())
                         or (round_deadline is not None and round_deadline.expired())
                         or reader.cancelled() or reader.cancelling() or owner.cancelling()):
@@ -859,6 +888,11 @@ class Runtime:
         model_task: asyncio.Task[bool] | None = None
         interrupted_locally = False
 
+        def supersede_model() -> None:
+            if (not model_complete and not superseded.done()
+                    and model_task is not None and not model_task.done()):
+                superseded.set_result(None)
+
         def retire_reader(task: asyncio.Task[bool]) -> None:
             nonlocal accept_model_events
             accept_model_events = False
@@ -874,17 +908,19 @@ class Runtime:
             with diagnostics.activate():
                 model_task = loop.create_task(read_model())
             while not model_task.done():
-                if voice_interrupted():
+                if superseded.done() or voice_interrupted():
                     interrupted_locally = True
                     retire_reader(model_task)
                     return "complete" if model_complete else "model_interrupted"
                 signal = delivery if delivery is not None else delivery_started
                 # wait 不会把 Runtime worker 的取消直接传给原生读流；由 retire_reader 启动关闭预算。
-                waiting = (model_task,) if not has_user_channel or signal.done() else (model_task, signal)
+                waiting = ((model_task, superseded, signal) if has_user_channel and not signal.done()
+                           else (model_task, superseded))
                 await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
-            if model_complete:
+            if model_complete or superseded.done():
                 self._report_model_cleanup(model_task, diagnostics=diagnostics)
-                return "complete"
+                interrupted_locally = superseded.done()
+                return "complete" if model_complete else "model_interrupted"
             if model_task.cancelled():
                 # 只观察子任务的取消；真正的外层取消由 asyncio.wait 继续抛出。
                 return "model_cancelled"
@@ -897,6 +933,7 @@ class Runtime:
         model_error = None
         try:
             try:
+                self._supersede_model = supersede_model
                 model_status = await complete_model()
                 if trigger_preempted:
                     return _ReplyResult("model_interrupted")  # 尚未派发，无回复可结算。
@@ -919,6 +956,7 @@ class Runtime:
                 diagnostics.failed(exc)
                 _LOG.error("model adapter failed")
             finally:
+                self._supersede_model = None
                 if selected is not None and selected.require_complete_model and model_status != "complete":
                     reply.abandon()
                 finish_reply_stream()
@@ -937,6 +975,10 @@ class Runtime:
             if model_status == "model_cancelled" and voice_interrupted():
                 interrupted_locally = True
                 model_status = "model_interrupted"
+            if model_status == "model_interrupted" and (superseded.done() or voice_incomplete):
+                # 两种语音打断都保留原运行中尚未被压缩的输入边界。
+                covered = prepared.summary.covers_through if prepared.summary else 0
+                self._restart_from = max(covered + 1, min(prepared.run_start.message_id, prepared.protected_from))
             # 以本次请求生成的正文为准，不以投递回执判断；等待请求终态消除帧顺序差异。
             if generated.strip():
                 silent_end_decision.set_result("text_present")

@@ -789,7 +789,7 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
 
                 async with running_agent(self.settings, history, model, _Channel(),
                                          session_id="main", roles=demo_roles(), schedulers=schedulers) as (main, tree):
-                    action = "_record_input" if timing == "before failure is handled" else "_finish_agent_run"
+                    action = "_record_pending" if timing == "before failure is handled" else "_finish_agent_run"
                     original = getattr(main, action)
 
                     async def pause_worker(*args, **kwargs):

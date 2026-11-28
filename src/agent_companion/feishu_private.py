@@ -120,7 +120,8 @@ class _Route:
         scheduler = self._scheduler
         if self._closed or self._stop_call != stop or scheduler is None:
             return
-        deliveries = (MessageDelivery(Message("user", text), "trigger"),) if text else ()
+        deliveries = ((MessageDelivery(Message("user", text), "trigger", voice_transcript=bool(text.strip())),)
+                      if text else ())
         can_wake = self._can_wake_call
         empty = text == "" and input_active is False and can_wake is not None and self._inbox_empty()
         if scheduler.call_input(stop, deliveries, input_active=input_active, empty_transcript=empty,

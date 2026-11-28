@@ -130,11 +130,12 @@ class DelegatedInput:
 
 @dataclass(frozen=True, slots=True)
 class MessageDelivery:
-    """交给运行时的一条消息；投递意图及录入关联不属于历史消息。"""
+    """交给运行时的一条消息；投递意图、实时转写标记及录入关联不属于历史消息。"""
 
     message: Message = field(repr=False)
     intent: Literal["trigger", "record"]
     delegation: DelegatedInput | None = field(default=None, kw_only=True)
+    voice_transcript: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         message = self.message

@@ -260,6 +260,43 @@ class SessionSchedulerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([m for m in model.requests[1] if m.kind == "user"],
                                  [initial.message, *(item.message for item in waiting)])
 
+    async def test_tool_continuation_rechecks_transcript_arriving_during_context_lock_retry(self):
+        for transcript in (False, True):
+            with self.subTest(transcript=transcript):
+                read_blocked, release_lock = asyncio.Event(), asyncio.Event()
+                model = _Model((ToolReady(ToolCall("c1", "probe", "{}")),),
+                               (TextDelta("continued"),), (TextDelta("next"),))
+
+                async def tool(args, context):
+                    return "ok"
+
+                spec = ToolSpec("probe", "continue", {"type": "object"})
+                runtime, history = self.make_runtime(model, tools=Tools([Tool(spec, tool)]), retry_sqlite_locks=True)
+                snapshot = history.context_snapshot
+
+                def read_snapshot(session_id):
+                    if model.requests and not release_lock.is_set():
+                        read_blocked.set()
+                        raise sqlite3.OperationalError("database is locked")
+                    return snapshot(session_id)
+
+                first = MessageDelivery(Message("user", "A"), "trigger")
+                second = MessageDelivery(Message("user", "B"), "trigger", voice_transcript=transcript)
+                with patch.object(history, "context_snapshot", side_effect=read_snapshot):
+                    runtime.submit_messages((first,))
+                    await asyncio.wait_for(read_blocked.wait(), 2)
+                    runtime.submit_messages((second,))
+                    release_lock.set()
+                    await asyncio.wait_for(runtime.wait_idle(), 2)
+
+                self.assertIsNone(runtime.last_failure)
+                requests = [[msg for msg in request if msg.kind == "user"] for request in model.requests]
+                expected = [[first.message], [first.message, second.message]] if transcript else [
+                    [first.message], [first.message], [first.message, second.message]]
+                self.assertEqual(requests, expected)
+                tool_reply = model.requests[1][1]
+                self.assertEqual(tool_reply.tool_calls[0].result, "ok")
+
     async def test_invalid_event_cannot_change_fifo_or_input_state(self):
         runtime, history = self.make_runtime(_Model((TextDelta("done"),)))
         scheduler = SessionSchedulers().get_or_create("main")
@@ -354,6 +391,56 @@ class SessionSchedulerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(attempts, 2)
                 self.assertIsNone(runtime.last_failure)
                 self.assertFalse(runtime.has_pending_messages)
+
+    async def test_statement_ioerr_keeps_merged_transcript_and_run_in_same_transaction(self):
+        requested = asyncio.Event()
+
+        class Model(_Model):
+            async def stream(self, messages, tools, *, thinking, instructions=None):
+                if not self.requests:
+                    self.requests.append(tuple(messages))
+                    requested.set()
+                    await asyncio.Future()
+                    return
+                async for event in super().stream(messages, tools, thinking=thinking, instructions=instructions):
+                    yield event
+
+        history = History(":memory:")
+        self.addCleanup(history.close)
+        agent = history.ensure_main_agent("main")
+        model = Model((TextDelta("done"),))
+        runtime = Runtime("main", history, model, _Channel(), agent=agent)
+        self.addAsyncCleanup(runtime.close)
+        first = MessageDelivery(Message("user", "A"), "trigger")
+        transcript = MessageDelivery(Message("user", "B"), "trigger", voice_transcript=True)
+        record = MessageDelivery(Message("user", "C"), "record")
+        wake = MessageDelivery(Message("user", "D"), "record")
+        append = history._append
+
+        def fail_after_statement(session_id, messages, **kwargs):
+            messages = tuple(messages)
+            ids = append(session_id, messages, **kwargs)
+            if record.message in messages:
+                error = sqlite3.OperationalError("simulated IOERR")
+                error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+                raise error
+            return ids
+
+        runtime.submit_messages((first,))
+        await asyncio.wait_for(requested.wait(), 2)
+        with patch.object(history, "_append", side_effect=fail_after_statement):
+            runtime.submit_messages((transcript,))
+            runtime.submit_messages((record,))
+            await asyncio.wait_for(runtime.wait_idle(), 2)
+        self.assertEqual(runtime.last_failure, "input_write_failed")
+        self.assertFalse(runtime.input_retry_forbidden)
+        self.assertEqual([row.message for row in history.read_after("main")], [first.message])
+        self.assertEqual(history._db.execute("SELECT count(*) FROM agent_runs").fetchone()[0], 1)
+
+        runtime.submit_messages((wake,))
+        await asyncio.wait_for(runtime.wait_idle(), 2)
+        self.assertIsNone(runtime.last_failure)
+        self.assertEqual(model.requests, [(first.message,), (first.message, transcript.message, record.message, wake.message)])
 
     async def test_failed_input_waits_for_new_submission_and_only_retries_when_safe(self):
         cases = ((sqlite3.SQLITE_CORRUPT, 1, False), (sqlite3.SQLITE_IOERR, 2, True),

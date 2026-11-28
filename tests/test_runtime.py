@@ -8,7 +8,7 @@ from unittest.mock import patch
 from agent_companion.config import RuntimeSettings
 from agent_companion.images import save_image
 from agent_companion.models.deepseek import MODEL_NAME, DeepSeek, _replay_key, build_request
-from agent_companion.protocol import (AssistantPartsReady, DeliveryStatus, Message, MessageDelivery, ModelError,
+from agent_companion.protocol import (AssistantPartsReady, DeliveryStatus, Message, MessageDelivery, ModelClosing, ModelError,
                                       PrivateData, Reasoning, Receipt,
                                       ReplyDelivery, Text, TextDelta, ToolCall,
                                       ToolReady, ToolSpec)
@@ -16,6 +16,7 @@ from agent_companion.runtime.context import PreparedContext
 from agent_companion.runtime.engine import Runtime
 from agent_companion.runtime.silent_end import SILENT_END_TOOL, SILENT_END_TOOL_NAME
 from agent_companion.runtime.tools import Tool, Tools
+from agent_companion.session_scheduler import SessionScheduler
 from agent_companion.storage.sqlite import History, Summary
 from test_message_support import PNG_BYTES, assistant_message, image_workspace, reasoning_parts, tool_calls
 
@@ -589,6 +590,211 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         await self.idle(runtime)
         self.assertEqual(len(model.requests), 2)
 
+    async def test_voice_transcript_preempts_before_first_frame(self):
+        for racing_tool_frame in (False, True):
+            with self.subTest(racing_tool_frame=racing_tool_frame):
+                requested, release_frame = asyncio.Event(), asyncio.Event()
+                first, second = (MessageDelivery(Message("user", text), "trigger", voice_transcript=True)
+                                 for text in ("第一段话", "还有"))
+                executed = []
+
+                async def old_reply():
+                    requested.set()
+                    await release_frame.wait()
+                    yield ToolReady(CALL)
+                    yield TextDelta("过期正文")
+
+                async def tool(args, context):
+                    executed.append(context.call_id)
+                    return "旧工具结果"
+
+                model = ScriptModel(old_reply, events(TextDelta("合并后的回复")))
+                channel = Channel()
+                runtime, history = self.setup_runtime(model, channel, tools=Tools([Tool(SPEC, tool)]))
+                scheduler = SessionScheduler()
+                scheduler.bind(runtime.submit_messages)
+
+                def stop():
+                    pass
+
+                scheduler.call_started(stop)
+                scheduler.call_input(stop, (first,), input_active=False)
+                await asyncio.wait_for(requested.wait(), 2)
+                scheduler.call_input(stop, (), input_active=True)
+                scheduler.call_input(stop, (second,), input_active=None)
+                self.assertFalse(runtime.has_pending_messages)
+                if racing_tool_frame:
+                    release_frame.set()  # 先让旧帧就绪，但在 reader 恢复前完成入队。
+                scheduler.call_input(stop, (), input_active=False)
+
+                await self.idle(runtime)
+                self.assertEqual(executed, [])
+                self.assertEqual([text for _, text in channel.replies], ["合并后的回复"])
+                self.assertEqual([request[0] for request in model.requests],
+                                 [[first.message], [first.message, second.message]])
+                self.assertEqual(history.outcomes("main")[0].model_status, "model_interrupted")
+                self.assertEqual([row.message for row in history.read_after("main")],
+                                 [first.message, second.message, Message("assistant", "合并后的回复")])
+
+    async def test_voice_restart_includes_transcript_arriving_during_write_lock_retry(self):
+        for via_receipt in (False, True):
+            with self.subTest(via_receipt=via_receipt):
+                await self._check_voice_restart_during_write_lock(via_receipt=via_receipt)
+
+    async def _check_voice_restart_during_write_lock(self, *, via_receipt):
+        requested, release_frame, write_blocked = (asyncio.Event() for _ in range(3))
+        stop_playback = asyncio.Event()
+        first = MessageDelivery(Message("user", "A"), "trigger", voice_transcript=True)
+        second = MessageDelivery(Message("user", "T" if via_receipt else "B"), "trigger",
+                                 voice_transcript=not via_receipt)
+        third = MessageDelivery(Message("user", "B" if via_receipt else "C"), "trigger", voice_transcript=True)
+        executed, attempts = [], []
+
+        class Voice(Channel):
+            async def deliver(self, reply):
+                if via_receipt and not self.replies:
+                    reply.select_voice_delivery()
+                    self.replies.append((reply.info, await anext(reply)))
+                    await stop_playback.wait()
+                    return Receipt(reply.info.reply_id, DeliveryStatus.PARTIAL, "已播")
+                return await super().deliver(reply)
+
+        async def old_reply():
+            if via_receipt:
+                yield TextDelta("已播，剩下未播")
+            requested.set()
+            await release_frame.wait()
+            yield TextDelta("过期回复")
+
+        async def restarted_reply():
+            if model.requests[-1][0][-1] == second.message:
+                yield ToolReady(CALL)  # 只有遗漏后续转写的请求才会执行工具。
+            else:
+                yield TextDelta("新回复")
+
+        async def tool(args, context):
+            executed.append(context.call_id)
+            return "工具结果"
+
+        model = ScriptModel(old_reply, restarted_reply, events(TextDelta("新回复")))
+        runtime, history = self.setup_runtime(model, Voice(), tools=Tools([Tool(SPEC, tool)]),
+                                              retry_sqlite_locks=True)
+        append = history.append
+
+        def append_with_busy(session_id, messages, **kwargs):
+            messages = tuple(messages)
+            attempts.append(messages)
+            if not write_blocked.is_set():
+                write_blocked.set()
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            return append(session_id, messages, **kwargs)
+
+        runtime.submit_messages((first,))
+        await asyncio.wait_for(requested.wait(), 2)
+        with patch.object(history, "append", side_effect=append_with_busy):
+            runtime.submit_messages((second,))
+            if via_receipt:
+                stop_playback.set()  # T 先入队，由停播回执打断旧模型。
+            await asyncio.wait_for(write_blocked.wait(), 2)
+            runtime.submit_messages((third,))
+            await self.idle(runtime)
+
+        expected = [first.message]
+        if via_receipt:
+            expected.append(Message("assistant", "已播"))
+        expected.extend((second.message, third.message))
+        self.assertEqual([request[0] for request in model.requests],
+                         [[first.message], expected])
+        self.assertEqual(executed, [])
+        self.assertEqual(attempts, [(second.message,), (second.message, third.message)])
+        self.assertEqual([row.message for row in history.read_after("main")],
+                         [*expected, Message("assistant", "新回复")])
+
+    async def test_voice_transcripts_wait_for_started_tool_then_generate_once(self):
+        for terminal in ("streaming", "zero_receipt", "partial_receipt", "eof", "closing"):
+            with self.subTest(terminal=terminal):
+                tool_started, release_tool = asyncio.Event(), asyncio.Event()
+                model_stopped, release_model = asyncio.Event(), asyncio.Event()
+                close_started, close_finished = asyncio.Event(), asyncio.Event()
+                stop_playback = asyncio.Event()
+                receipt_status = {"zero_receipt": DeliveryStatus.ZERO,
+                                  "partial_receipt": DeliveryStatus.PARTIAL}.get(terminal)
+                confirmed = "已经播出" if receipt_status == DeliveryStatus.PARTIAL else ""
+                first, second, third = (MessageDelivery(Message("user", text), "trigger", voice_transcript=True)
+                                        for text in ("第一段话", "还有", "最后一句"))
+                requests, executed = [], []
+
+                class Voice(Channel):
+                    async def deliver(self, reply):
+                        if not self.replies and receipt_status is not None:
+                            reply.select_voice_delivery()
+                            self.replies.append((reply.info, await anext(reply)))
+                            await stop_playback.wait()
+                            return Receipt(reply.info.reply_id, receipt_status, confirmed)
+                        return await super().deliver(reply)
+
+                class Model:
+                    async def stream(self, messages, tools, *, thinking, instructions=None):
+                        requests.append(list(messages))
+                        if len(requests) > 1:
+                            yield TextDelta("新的回复")
+                            return
+                        if receipt_status is not None:
+                            yield TextDelta("已经播出，剩下未播")
+                        yield ToolReady(CALL)
+                        if terminal == "streaming" or receipt_status is not None:
+                            try:
+                                await release_model.wait()
+                            finally:
+                                model_stopped.set()
+                        elif terminal == "closing":
+                            try:
+                                yield ModelClosing(complete=True)
+                            finally:
+                                close_started.set()
+                                await release_model.wait()
+                                close_finished.set()
+
+                async def tool(args, context):
+                    executed.append(context.call_id)
+                    tool_started.set()
+                    await release_tool.wait()
+                    return "工具结果"
+
+                runtime, history = self.setup_runtime(Model(), Voice(), tools=Tools([Tool(SPEC, tool)]))
+                runtime.submit_messages((first,))
+                await asyncio.wait_for(tool_started.wait(), 2)
+                if terminal == "closing":
+                    await asyncio.wait_for(close_started.wait(), 2)
+                if receipt_status is not None:
+                    stop_playback.set()
+                    await asyncio.wait_for(model_stopped.wait(), 2)
+                runtime.submit_messages((second,))
+                if terminal == "streaming":
+                    await asyncio.wait_for(model_stopped.wait(), 2)
+                runtime.submit_messages((third,))
+                self.assertEqual(requests, [[first.message]])
+                self.assertFalse(any(row.message in (second.message, third.message) for row in history.read_after("main")))
+
+                if terminal == "closing":
+                    release_model.set()
+                release_tool.set()
+                await self.idle(runtime)
+                if terminal == "closing":
+                    self.assertTrue(close_finished.is_set())
+                self.assertEqual(executed, [CALL.id])
+                outcome = history.outcomes("main")[0]
+                self.assertEqual(outcome.model_status,
+                                 "complete" if terminal in ("eof", "closing") else "model_interrupted")
+                self.assertEqual(outcome.delivery_status, receipt_status)
+                combined = [first.message, assistant_message(confirmed, (replace(CALL, result="工具结果"),)),
+                            second.message, third.message]
+                self.assertEqual(requests, [[first.message], combined])
+                self.assertEqual([row.message for row in history.read_after("main")],
+                                 [*combined, Message("assistant", "新的回复")])
+
     async def test_voice_receipt_stops_blocked_model_but_settles_started_tool_and_next_run(self):
         for status, confirmed in ((DeliveryStatus.PARTIAL, "first"), (DeliveryStatus.ZERO, "")):
             with self.subTest(status=status):
@@ -638,6 +844,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                     runtime.submit_messages([MessageDelivery(Message("user", "two"), "trigger")])
                     receipt_ready.set()
                     await asyncio.wait_for(model_cancelled.wait(), 2)
+                    runtime.submit_messages([MessageDelivery(Message("user", "three"), "trigger")])
                     self.assertEqual(history.outcomes("main"), [])
                     self.assertEqual(len(requests), 1)
                     release_tool.set()
@@ -645,9 +852,12 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(model_closed.is_set())
                     self.assertEqual(requests[1], [Message("user", "one"), assistant_message(confirmed, (replace(CALL, result="tool result"),)),
                                                   Message("user", "two")])
-                    first, second = history.outcomes("main")
+                    # 单有停播回执不合并普通输入。
+                    self.assertEqual(requests[2], [*requests[1], Message("assistant", "next"), Message("user", "three")])
+                    first, second, third = history.outcomes("main")
                     self.assertEqual((first.model_status, first.delivery_status), ("model_interrupted", status))
                     self.assertNotEqual(first.run_id, second.run_id)
+                    self.assertNotEqual(second.run_id, third.run_id)
                     release_model.set()
                     await asyncio.wait_for(model_closed.wait(), 2)
                     self.assertEqual(ran_calls, [CALL.id])
@@ -922,18 +1132,21 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         async def tool(args, context):
             return "tool result"
 
-        model = ScriptModel(script, events(TextDelta("next")))
+        model = ScriptModel(script, events(TextDelta("next")), events(TextDelta("another")))
         runtime, history = self.setup_runtime(model, Voice(), tools=Tools([Tool(SPEC, tool)]))
         runtime.submit_messages([MessageDelivery(Message("user", "one"), "trigger")])
         await asyncio.wait_for(model_finished.wait(), 2)
-        runtime.submit_messages([MessageDelivery(Message("user", "two"), "trigger")])
+        runtime.submit_messages([MessageDelivery(Message("user", "two"), "trigger", voice_transcript=True)])
+        runtime.submit_messages([MessageDelivery(Message("user", "three"), "trigger", voice_transcript=True)])
         release_receipt.set()
         await self.idle(runtime)
-        first, second = history.outcomes("main")
+        first, second, third = history.outcomes("main")
         self.assertEqual((first.model_status, first.delivery_status), ("complete", DeliveryStatus.PARTIAL))
         self.assertNotEqual(first.run_id, second.run_id)
+        self.assertNotEqual(second.run_id, third.run_id)
         self.assertEqual(model.requests[1][0], [Message("user", "one"), assistant_message("first", (replace(CALL, result="tool result"),), reasoning=replay),
                                                 Message("user", "two")])
+        self.assertEqual(model.requests[2][0], [*model.requests[1][0], Message("assistant", "next"), Message("user", "three")])
 
     async def test_voice_interruption_blocks_queued_serial_tool(self):
         for model_complete in (False, True):

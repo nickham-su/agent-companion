@@ -1124,9 +1124,11 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
                 if after_idle:
                     asr.release.set()
                     await asyncio.wait_for(idle_reported.wait(), 2)
-                release_model.set()
-                await _eventually(lambda: bool(_reply_deliveries(history, session)))
-                self.assertEqual(_reply_deliveries(history, session)[0].delivery_status, DeliveryStatus.ZERO)
+                else:
+                    release_model.set()
+                await _eventually(lambda: any(row.model_status == "model_interrupted" for row in history.outcomes(session)))
+                first, = (row for row in history.outcomes(session) if row.model_status == "model_interrupted")
+                self.assertEqual(first.delivery_status, None if after_idle else DeliveryStatus.ZERO)
                 if not after_idle:
                     self.assertEqual(tts.calls, [])
                     asr.release.set()
@@ -1135,13 +1137,13 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tts.calls, [("新话轮。", 16000)])
                 self.assertEqual([message.kind for message in _conversation_lines(history, session)],
                                  ["user", "user", "assistant"])
-                first, second = _reply_deliveries(history, session)
+                second = history.outcomes(session)[-1]
                 self.assertNotEqual(first.run_id, second.run_id)
 
     async def test_voice_intercepts_first_handoff_while_user_input_is_pending(self):
         await self._assert_voice_intercept(after_idle=False)
 
-    async def test_voice_intercepts_obsolete_first_handoff_even_after_transcription_finished(self):
+    async def test_voice_transcript_cancels_model_without_waiting_for_first_handoff(self):
         await self._assert_voice_intercept(after_idle=True)
 
     async def test_call_empty_transcript_wakes_only_after_playback_and_yields_to_input(self):
