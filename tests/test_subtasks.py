@@ -21,7 +21,7 @@ from agent_companion.models.deepseek import DeepSeek
 from agent_companion.protocol import (AgentReply, DeliveryStatus, Message, MessageDelivery, ModelError,
                                       Receipt, TextDelta, ToolCall, ToolReady, UserSource)
 from agent_companion.runtime.silent_end import SILENT_END_TOOL_NAME
-from agent_companion.runtime.subtasks import AgentRole, DELEGATE_TOOL_NAME, demo_roles
+from agent_companion.runtime.subtasks import AgentRole, DELEGATE_TOOL_NAME, GET_AGENT_STATUS_TOOL_NAME, demo_roles
 from agent_companion.runtime.timers import CANCEL_TIMER_TOOL_NAME, SET_TIMER_TOOL_NAME, Timers
 from agent_companion.runtime.tools import ToolContext
 from agent_companion.session_scheduler import SessionSchedulers
@@ -127,6 +127,16 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
     def _session(self, acceptance):
         return self.history.agent(acceptance["agent_id"]).session_id
 
+    async def _status(self, runtime, target_id, *, arguments=None, context=None):
+        if arguments is None:
+            arguments = json.dumps({"agent_id": target_id})
+        call = ToolCall("status", GET_AGENT_STATUS_TOOL_NAME, arguments)
+        context = context or ToolContext(runtime.session_id, "query-run", call.id, agent_id=runtime.agent.agent_id)
+        return json.loads(await runtime._tools.execute(call, context))
+
+    def _snapshot(self, agent_id, status, run_id=None, completed_tool_rounds=None):
+        return dict(agent_id=agent_id, status=status, run_id=run_id, completed_tool_rounds=completed_tool_rounds)
+
     async def _open_native_job(self, runtime, tree, call_id):
         agent_id = runtime.agent.agent_id
         run_id = f"parent-{call_id}"
@@ -137,6 +147,127 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
         accepted = json.loads(await tree._delegate(json.loads(call.arguments), context))
         self.assertEqual(accepted, {"status": "accepted", "agent_id": self._delegation(call_id).agent_id})
         return call_id
+
+    async def test_status_reports_runtime_queue_and_counts_one_settled_reply_per_run(self):
+        roles = demo_roles()
+        roles["main"] = replace(roles["main"], tools=(DELEGATE_TOOL_NAME, GET_AGENT_STATUS_TOOL_NAME))
+        roles["general"] = replace(roles["general"], tools=(CANCEL_TIMER_TOOL_NAME,))
+        first, continue_first, follow_up, finish_first, second, finish_second = (asyncio.Event() for _ in range(6))
+
+        async def answer(messages, tools):
+            last = messages[-1]
+            if last.content == "fixture task":
+                first.set()
+                await continue_first.wait()
+                for call_id in ("check-a", "check-b"):
+                    yield ToolReady(ToolCall(call_id, CANCEL_TIMER_TOOL_NAME, '{"timer_id":"missing"}'))
+            elif last.tool_calls:
+                follow_up.set()
+                await finish_first.wait()
+                yield TextDelta("first result")
+            elif last.content == "second task":
+                second.set()
+                await finish_second.wait()
+                yield TextDelta("second result")
+            else:
+                yield TextDelta("parent result")
+
+        async with running_agent(self.settings, self.history, _Model(answer), self.channel,
+                                 session_id="main", roles=roles) as (main, tree):
+            await self._open_native_job(main, tree, "first")
+            agent_id = self._delegation("first").agent_id
+            self.assertEqual(await self._status(main, agent_id), self._snapshot(agent_id, "queued"))
+            await _wait(first.wait())
+            first_run = self._delegation("first").run_id
+            self.assertEqual(await self._status(main, agent_id), self._snapshot(agent_id, "running", first_run, 0))
+
+            continue_first.set()
+            await _wait(follow_up.wait())
+            context = ToolContext("main", "parent-first", "second", agent_id=main.agent.agent_id)
+            accepted = json.loads(await tree._delegate({"agent_id": agent_id, "prompt": "second task"}, context))
+            self.assertEqual(accepted, {"status": "accepted", "agent_id": agent_id})
+            self.assertEqual(await self._status(main, agent_id), self._snapshot(agent_id, "running", first_run, 1))
+            child = tree._bindings[agent_id].runtime
+            self.assertTrue(child.has_pending_messages)
+            self.assertEqual(self._acceptances(child.session_id), {
+                "check-a": {"status": "not_active"}, "check-b": {"status": "not_active"},
+            })
+
+            finish_first.set()
+            await _wait(second.wait())
+            second_run = self._delegation("second").run_id
+            self.assertNotEqual(first_run, second_run)
+            self.assertEqual(await self._status(main, agent_id), self._snapshot(agent_id, "running", second_run, 0))
+            finish_second.set()
+            await _wait(tree.wait_idle())
+            self.assertEqual(await self._status(main, agent_id), self._snapshot(agent_id, "idle"))
+
+    async def test_status_requires_role_permission_and_direct_parent_with_matching_session(self):
+        root = self.history.ensure_main_agent("main")
+        other = self.history.ensure_main_agent("other")
+
+        def create_child(parent, run_id, role):
+            self.history.start_agent_run(parent.agent_id, run_id, can_start=lambda: True)
+            child, _ = self.history.accept_delegation(parent.agent_id, run_id, "fixture", role_id=role)
+            return child
+
+        child = create_child(root, "root-run", "general")
+        grandchild = create_child(child, "child-run", "general")
+        outsider = create_child(other, "other-run", "general")
+        roles = {
+            "main": AgentRole(None, (GET_AGENT_STATUS_TOOL_NAME,)),
+            "general": AgentRole(None, (DELEGATE_TOOL_NAME,)),
+        }
+
+        async with running_agent(self.settings, self.history, _Model(None), self.channel,
+                                 session_id="main", roles=roles) as (main, tree):
+            bound_child = tree._bind(child).runtime
+            self.assertEqual(tuple(spec.name for spec in main._tools.specs), (GET_AGENT_STATUS_TOOL_NAME,))
+            self.assertEqual(tuple(spec.name for spec in bound_child._tools.specs), (DELEGATE_TOOL_NAME,))
+            with patch.object(self.history, "agent", wraps=self.history.agent) as read:
+                self.assertEqual(await self._status(bound_child, grandchild.agent_id), {"error": "unknown_tool"})
+                read.assert_not_called()
+            self.assertEqual(await self._status(main, child.agent_id), self._snapshot(child.agent_id, "idle"))
+            for agent_id in ("unknown", root.agent_id, grandchild.agent_id, outsider.agent_id):
+                with self.subTest(agent_id=agent_id):
+                    self.assertEqual(await self._status(main, agent_id), {"error": "unknown_child_agent"})
+            for context in (
+                ToolContext("other", "query-run", "status", agent_id=root.agent_id),
+                ToolContext("main", "query-run", "status", agent_id=other.agent_id),
+            ):
+                with self.subTest(context=context), patch.object(self.history, "agent", wraps=self.history.agent) as read:
+                    self.assertEqual(await self._status(main, child.agent_id, context=context),
+                                     {"error": "unknown_child_agent"})
+                    read.assert_not_called()
+            for arguments in ('{}', '{"agent_id":1}', '{"agent_id":" "}', '{"agent_id":"x","extra":1}',
+                              '{"agent_id":"\\ud800"}', '{"agent_id":"x","agent_id":"y"}'):
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(await self._status(main, child.agent_id, arguments=arguments),
+                                     {"error": "invalid_arguments"})
+            with (patch.object(self.history, "agent", side_effect=OperationalError("database is locked")) as read,
+                  self.assertLogs("agent_companion.runtime.subtasks", level="WARNING")):
+                self.assertEqual(await self._status(main, child.agent_id), {"error": "status_unavailable"})
+                read.assert_called_once_with(child.agent_id, wait_for_lock=False)
+
+    async def test_status_after_reopening_database_does_not_bind_child_or_replay_work(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "history.sqlite3"
+            with closing(History(path)) as history:
+                root = history.ensure_main_agent("main")
+                history.start_agent_run(root.agent_id, "old-parent", can_start=lambda: True)
+                child, _ = history.accept_delegation(root.agent_id, "old-parent", "first", role_id="general")
+                history.start_agent_run(child.agent_id, "old-child", can_start=lambda: True)
+                self.assertEqual(history.agent_run("old-child").status, "running")
+
+            roles = {"main": AgentRole(None, (GET_AGENT_STATUS_TOOL_NAME,))}
+            model = _Model(None)
+            with closing(History(path)) as history:
+                async with running_agent(self.settings, history, model, self.channel,
+                                         session_id="main", roles=roles) as (main, tree):
+                    self.assertEqual(await self._status(main, child.agent_id), self._snapshot(child.agent_id, "idle"))
+                    self.assertEqual(set(tree._bindings), {root.agent_id})
+                    self.assertEqual(history.agent_run("old-child").status, "interrupted")
+                    self.assertEqual(model.requests, [])
 
     async def test_native_subtask_transport_finishes_or_expires_before_releasing_parent(self):
         for mode in ("complete", "graceful", "timeout"):
@@ -998,6 +1129,8 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
                 calls = 0
                 session = "fault fixture"
                 schedulers = SessionSchedulers()
+                roles = demo_roles()
+                roles["main"] = replace(roles["main"], tools=(DELEGATE_TOOL_NAME, GET_AGENT_STATUS_TOOL_NAME))
                 scheduler = schedulers.get_or_create(session)
                 observed_at_handoff = []
                 attempted_run = None
@@ -1035,7 +1168,7 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
                       patch.object(scheduler, "submit_internal", side_effect=observe),
                       patch("agent_companion.runtime.sqlite_access._LOCK_RETRIES", 2)):
                     async with running_agent(self.settings, history, model, self.channel, session_id=session,
-                                             retry_sqlite_locks=True, roles=demo_roles(),
+                                             retry_sqlite_locks=True, roles=roles,
                                              schedulers=schedulers) as (main, tree):
                         main.submit_messages((MessageDelivery(Message("user", "try child"), "trigger"),))
                         if writes_blocked > 2:
@@ -1047,7 +1180,12 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
                         messages = [item.message for item in history.read_after(session)]
                         notices = _result_inputs(messages)
                         (tool,) = all_tool_calls(messages)
-                        run_id = stored_delegation(history, session, tool.id).run_id
+                        delegation = stored_delegation(history, session, tool.id)
+                        run_id = delegation.run_id
+                        if writes_blocked > 2:
+                            self.assertEqual(history.agent_run(run_id).status, "running")
+                            self.assertEqual(await self._status(main, delegation.agent_id),
+                                             self._snapshot(delegation.agent_id, "idle"))
                     persisted = history.agent_run(run_id)
 
                 self.assertEqual(calls, 2 if writes_blocked == 1 else 3)

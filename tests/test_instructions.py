@@ -65,6 +65,13 @@ class _RoleFiles:
 
 
 class RoleFileTests(_RoleFiles, unittest.TestCase):
+    def test_agent_status_and_delegation_are_independently_configured(self):
+        self.write_role("main", "主角色", tools=("delegate_to_agent",))
+        self.write_role("review", "子角色", tools=("get_agent_status",), description="审阅")
+        roles = load_roles(self.workdir)
+        self.assertEqual(roles["main"].tools, ("delegate_to_agent",))
+        self.assertEqual(roles["review"].tools, ("get_agent_status",))
+
     def test_silent_end_requires_each_role_to_opt_in(self):
         self.write_role("main", "主角色")
         self.write_role("review", "子角色", tools=("silent_end",), description="审阅")

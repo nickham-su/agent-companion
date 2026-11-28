@@ -278,6 +278,8 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         usage = []
 
         async def tool(args, context):
+            self.assertEqual(runtime.active_run.run_id, context.run_id)
+            self.assertEqual(runtime.active_run.completed_tool_rounds, 0)
             usage.append(context.call_id)
             return "工具结果"
 
@@ -290,6 +292,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         history.save_summary("main", Summary(old_id, "合成摘要"))
         runtime.trigger_run()
         await self.idle(runtime)
+        self.assertIsNone(runtime.active_run)
         self.assertEqual(usage, [CALL.id])
         (first, _, _), (second, _, _) = model.requests
         self.assertEqual(first, [Message("compaction_summary", "合成摘要")])
@@ -333,6 +336,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(history, "start_agent_run", side_effect=locked):
             runtime.trigger_run()
             await asyncio.wait_for(attempted.wait(), 2)
+            self.assertIsNone(runtime.active_run)
             real = Message("user", "在重试期间到达")
             runtime.submit_messages((MessageDelivery(real, "trigger"),))
             await self.idle(runtime)
@@ -1495,8 +1499,10 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         runtime, history = self.setup_runtime(Model(), HangingChannel(), tools=Tools([Tool(SPEC, check_tool)]))
         runtime.submit_messages([MessageDelivery(Message("user", "started"), "trigger")])
         await asyncio.wait_for(asyncio.gather(delivery_started.wait(), tool_started.wait()), 2)
+        self.assertIsNotNone(runtime.active_run)
         runtime.submit_messages([MessageDelivery(Message("user", "discarded on close"), "trigger")])
         await asyncio.wait_for(runtime.close(), 2)
+        self.assertIsNone(runtime.active_run)
         await asyncio.wait_for(asyncio.gather(delivery_cancelled.wait(), tool_cancelled.wait(), model_closed.wait()), 2)
         self.assertEqual(late_calls, [])
         self.assertEqual(history.outcomes("main"), [])

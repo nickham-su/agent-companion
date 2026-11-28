@@ -5,6 +5,7 @@ model_id = "chat"
 # 只提供 tools 列表中的工具，不按本轮输入来源另行授权。
 # 可用工具：
 # - delegate_to_agent：将任务异步委派给子 Agent。
+# - get_agent_status：查询直属子 Agent 的状态快照。
 # - set_timer：登记定时器，到期时唤醒会话。
 # - cancel_timer：取消当前会话的定时器。
 # - bash：执行 Bash 命令并等待结果。

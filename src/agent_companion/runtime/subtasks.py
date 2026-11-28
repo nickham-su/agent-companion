@@ -1,10 +1,11 @@
-"""组装同一主 Agent 下的运行时，处理异步委派与直属回投。"""
+"""组装同一主 Agent 下的运行时，处理异步委派、状态查询与直属回投。"""
 
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import json
 import logging
+from sqlite3 import Error as SQLiteError
 from typing import Any
 
 from ..config import RuntimeSettings
@@ -25,8 +26,9 @@ from .view_image import VIEW_IMAGE_TOOL
 
 _LOG = logging.getLogger(__name__)
 DELEGATE_TOOL_NAME = "delegate_to_agent"
+GET_AGENT_STATUS_TOOL_NAME = "get_agent_status"
 AGENT_TOOL_NAMES = frozenset({
-    SEND_TEXT_TOOL_NAME, SILENT_END_TOOL_NAME,
+    SEND_TEXT_TOOL_NAME, SILENT_END_TOOL_NAME, GET_AGENT_STATUS_TOOL_NAME,
     DELEGATE_TOOL_NAME, SET_TIMER_TOOL_NAME, CANCEL_TIMER_TOOL_NAME, BASH_TOOL_NAME, VIEW_IMAGE_TOOL.spec.name,
 })
 
@@ -86,6 +88,18 @@ class AgentTree:
         self._sqlite = SQLiteAccess(retry_locks=retry_sqlite_locks, stopped=lambda: self._closed)
         descriptions = {name: role.description for name, role in sorted(self._roles.items()) if name != "main"}
         self._delegate_tool = self._make_delegate_tool(descriptions)
+        self._status_tool = Tool(ToolSpec(
+            GET_AGENT_STATUS_TOOL_NAME,
+            "立即查询直属子 Agent 的状态快照：running（有活动运行）、queued（无活动运行但有待处理输入）"
+            "或 idle（两者皆无）。run_id 只用于比较是否是同一次运行，已结算的工具轮数 completed_tool_rounds "
+            "仅供参考；无活动运行时两者均为 null。",
+            {
+                "type": "object",
+                "properties": {"agent_id": {"type": "string", "description": "直属子 Agent 的 ID"}},
+                "required": ["agent_id"],
+                "additionalProperties": False,
+            },
+        ), self._get_agent_status, reject_duplicate_keys=True)
 
     def _make_delegate_tool(self, descriptions: dict[str, str]) -> Tool:
         role_property: dict[str, Any] = {"type": "string", "description": "创建指定角色"}
@@ -125,6 +139,7 @@ class AgentTree:
             role = self._roles[agent.role_id]
             timers = None
             available = {DELEGATE_TOOL_NAME: self._delegate_tool, BASH_TOOL_NAME: self._bash.tool,
+                         GET_AGENT_STATUS_TOOL_NAME: self._status_tool,
                          VIEW_IMAGE_TOOL.spec.name: VIEW_IMAGE_TOOL, SEND_TEXT_TOOL_NAME: self._send_text_tool,
                          SILENT_END_TOOL_NAME: SILENT_END_TOOL}
             if SET_TIMER_TOOL_NAME in role.tools or CANCEL_TIMER_TOOL_NAME in role.tools:
@@ -161,6 +176,37 @@ class AgentTree:
             if reserved_here:
                 self._schedulers.release_child(agent.session_id, scheduler, owner)
             raise
+
+    async def _get_agent_status(self, args: dict[str, Any], context: ToolContext) -> str:
+        target_id = args.get("agent_id")
+        if args.keys() != {"agent_id"} or not isinstance(target_id, str) or not target_id.strip():
+            return '{"error":"invalid_arguments"}'
+        try:
+            target_id.encode("utf-8")
+        except UnicodeEncodeError:
+            return '{"error":"invalid_arguments"}'
+
+        parent = self._bindings.get(context.agent_id) if context.agent_id is not None else None
+        if parent is None or parent.runtime.session_id != context.session_id:
+            return '{"error":"unknown_child_agent"}'
+        try:
+            child = self._history.agent(target_id, wait_for_lock=False)
+        except SQLiteError as exc:
+            _LOG.warning("agent status read failed; error_type=%s", type(exc).__name__)
+            return '{"error":"status_unavailable"}'
+        if child is None or child.parent_agent_id != context.agent_id:
+            return '{"error":"unknown_child_agent"}'
+
+        binding = self._bindings.get(child.agent_id)
+        active = binding.runtime.active_run if binding is not None else None
+        status = "running" if active is not None else (
+            "queued" if binding is not None and binding.runtime.has_pending_messages else "idle")
+        return json.dumps({
+            "agent_id": child.agent_id,
+            "status": status,
+            "run_id": active.run_id if active is not None else None,
+            "completed_tool_rounds": active.completed_tool_rounds if active is not None else None,
+        })
 
     async def _delegate(self, args: dict[str, Any], context: ToolContext) -> str:
         if self._closed:

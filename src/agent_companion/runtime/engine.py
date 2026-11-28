@@ -93,6 +93,12 @@ class _RunResult:
     silent: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class ActiveRun:
+    run_id: str
+    completed_tool_rounds: int = 0
+
+
 class Runtime:
     """每个 Session 一个队列和一个活动运行；可共享模型、工具和 SQLite。"""
 
@@ -124,6 +130,7 @@ class Runtime:
         self._instructions = instructions
         self._origin_options = {"model_origin": model_origin} if model_origin is not None else {}
         self._pending: deque[tuple[MessageDelivery, ...]] = deque()
+        self._active_run: ActiveRun | None = None
         self._supersede_model: Callable[[], None] | None = None
         self._restart_from: int | None = None
         self._trigger: Callable[[], bool] | None = None
@@ -208,6 +215,10 @@ class Runtime:
         return self._idle.is_set()
 
     @property
+    def active_run(self) -> ActiveRun | None:
+        return self._active_run
+
+    @property
     def has_pending_messages(self) -> bool:
         return bool(self._pending)
 
@@ -262,7 +273,10 @@ class Runtime:
         try:
             while self._has_work() and not self._closed and not self._input_blocked and self._has_model_slot():
                 trigger, self._trigger = self._trigger, None
-                await self._process(uuid4().hex, trigger=trigger)
+                try:
+                    await self._process(uuid4().hex, trigger=trigger)
+                finally:
+                    self._active_run = None
         finally:
             self._worker = None
             self._idle.set()
@@ -309,6 +323,7 @@ class Runtime:
                     run_id, start=True, allow_merge=restart_from is not None)
                 self._restart_from = None
                 if recorded:
+                    self._active_run = ActiveRun(run_id)
                     protected_from = restart_from if merged and restart_from is not None else message_ids[0]
                     result = await self._run(run_id, protected_from)
             else:
@@ -321,6 +336,7 @@ class Runtime:
                 prepared = await self._prepare_trigger(run_id, can_start)
                 if prepared is not None:
                     recorded = True
+                    self._active_run = ActiveRun(run_id)
                     result = await self._run(run_id, prepared.protected_from, first_context=prepared,
                                              can_dispatch_first=can_start)
         except _InputWriteFailed as exc:
@@ -1033,6 +1049,8 @@ class Runtime:
                 raise _ToolResultWriteFailed
             needs_follow_up = any(call_id not in ignored_silent_ends for call_id in scheduled)
             tool_group_id = ids[0] if needs_follow_up and not voice_incomplete else None
+            if model_status == "complete" and scheduled and (active := self._active_run) is not None:
+                self._active_run = replace(active, completed_tool_rounds=active.completed_tool_rounds + 1)
             return _ReplyResult(model_status, tool_group_id, generated_text or confirmed_text or None,
                                 silent=silent_end_requested)
         finally:

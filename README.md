@@ -221,7 +221,7 @@ MiniMax 流式合成也可能以 HTTP 200 返回 JSON 业务错误而不是 SSE�
 正式启动时，只从进程启动工作目录的 `agents/` 加载顶层 UTF-8 `.md` 文件，不跟随符号链接，不读取旧 `AGENTS.md`。必须有通过校验的 `agents/main.md`，否则启动失败。仓库和部署包只提供 `main.example.md` 和 `sub.example.md`；`*.example.md` 不加载。本机实际角色文件由 Git 忽略。配置修改后重启生效。
 
 - `main.md` 是主角色。要添加子角色，将 `sub.example.md` 复制为 `review.md` 等实际文件；去掉 `.md` 的文件名就是角色 ID。
-- 每个文件开头用两行独占的 `+++` 包围 TOML 头部：`model_id` 必须指向已定义的 `[models.llm.<ID>]`，没有默认、继承或角色级字段覆盖；`tools` 必须是工具名数组，可填 `delegate_to_agent`、`set_timer`、`cancel_timer`、`bash`、`view_image`、`send_text`、`silent_end`，或填 `[]` 不启用工具；`description` 是角色分工，子角色必填非空描述，主角色可省略。只有主角色也能启动。`tools` 是该角色工具权限的唯一来源：配置的工具会提供给模型，未配置的不能执行，不按本轮输入来源另行授权。
+- 每个文件开头用两行独占的 `+++` 包围 TOML 头部：`model_id` 必须指向已定义的 `[models.llm.<ID>]`，没有默认、继承或角色级字段覆盖；`tools` 必须是工具名数组，可填 `delegate_to_agent`、`get_agent_status`、`set_timer`、`cancel_timer`、`bash`、`view_image`、`send_text`、`silent_end`，或填 `[]` 不启用工具；`description` 是角色分工，子角色必填非空描述，主角色可省略。只有主角色也能启动。`tools` 是该角色工具权限的唯一来源：配置的工具会提供给模型，未配置的不能执行，不按本轮输入来源另行授权。
 - 结束分隔线后的 Markdown 正文原样作为该角色的系统提示词，包括空行与换行。角色文件限 32 KiB，格式或工具名无效会在启动时报告对应文件。**角色正文和用于选择子角色的描述会发给模型服务，不要放入密钥、凭据或隐私信息，只在可信工作目录启动。**
 
 ### 静默结束本轮
@@ -259,7 +259,9 @@ MiniMax 流式合成也可能以 HTTP 200 返回 JSON 业务错误而不是 SSE�
 
 允许使用 `delegate_to_agent` 的 Agent 可以用 `agent` 选角色创建子 Agent，或用 `agent_id` 复用已有的直属子 Agent，两种方式都须传 `prompt`。受理立即返回 `status: accepted` 和 `agent_id`，不等待结果。新建 Agent 的 ID 形式为 `a-7c3e9b2f`。每个 Agent 串行处理输入，不同 Agent 可并行。新委派和下级回复与其他消息走同一 FIFO。投递前标记 `trigger`（可以启动运行）或 `record`（只记录），标记不写入历史。Runtime 在既有安全点按原序写完一批，才决定是否请求模型：工具已结算且允许续轮时沿用本次运行，已结束或空闲时只有有效 `trigger` 才新开运行。子 Agent 的每轮最终回复或错误发至直属父级，一次委派可收到多次回投。模型只看到来源 `agent_id`、状态及正文或错误。
 
-`delegation_id` 和 `run_id` 仅供内部关联和诊断，不进入工具回执和回投正文。用 `History.delegation(delegation_id)` 和 `History.agent_run(run_id)` 核对受理与运行，用父会话历史核对实际写入的异步结果。每次子运行的终态先写入 SQLite 再回投，父级直接把回投作为一条新异步结果，不查库比对正文或去重；持续写入失败只记录诊断，不重复执行模型、工具或回投。关闭时停止受理和回投，未结算工作标记中断，重启不补跑或补投；本版持久化的 Agent 及其历史可继续复用。已绑定角色缺失时不能复用该子 Agent，恢复同名文件并重启后可继续；没有可用子角色时，已配置的委派工具仍会提供给模型；具体创建角色或复用目标在调用时校验。
+角色 `tools` 包含 `get_agent_status` 时，可以用 `agent_id` 查询直属子 Agent；该工具不随 `delegate_to_agent` 自动启用。查询立即返回 `agent_id`、`status`、`run_id`、`completed_tool_rounds`。有活动运行时为 `running`；否则 Runtime 中有待处理输入则为 `queued`，没有则为 `idle`。`run_id` 只用于比较两次快照是否属于同一次运行。模型正常完成且回复结算成功时，同一回复中的多个工具只计一轮；`completed_tool_rounds` 从 `0` 开始，仅供参考，没变化不代表卡住。`queued` 和 `idle` 的运行 ID 和轮数均为 `null`。重启后尚未绑定的直属子 Agent 返回 `idle`，查询不会创建 Runtime 或补跑任务。
+
+除 `get_agent_status` 返回当前活动运行的 `run_id` 外，`delegation_id` 和 `run_id` 仅供内部关联和诊断，不进入委派回执和回投正文。用 `History.delegation(delegation_id)` 和 `History.agent_run(run_id)` 核对受理与运行，用父会话历史核对实际写入的异步结果。每次子运行的终态先写入 SQLite 再回投，父级直接把回投作为一条新异步结果，不查库比对正文或去重；持续写入失败只记录诊断，不重复执行模型、工具或回投。关闭时停止受理和回投，未结算工作标记中断，重启不补跑或补投；本版持久化的 Agent 及其历史可继续复用。已绑定角色缺失时不能复用该子 Agent，恢复同名文件并重启后可继续；没有可用子角色时，已配置的委派工具仍会提供给模型；具体创建角色或复用目标在调用时校验。
 
 角色 `tools` 包含 `set_timer` 时，该 Agent 可登记会话定时器。默认单次触发；单次和循环的 `interval_seconds` 都必须是至少 30 秒的有限数字，可以是小数。循环时传 `mode: "repeat"`，并指定 `max_fires`（1–100 的整数，含两端）。单次和循环合计每个会话最多 8 个活跃定时器，取消或完成后释放名额。`message` 可选，登记立即返回 `timer_id`，例如 `t-4c7e0a93b2-1`，由会话绑定的随机前缀与递增序号组成。
 

@@ -2,7 +2,7 @@
 
 from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterable, Iterator, Sequence, Set
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 import json
 from os import fspath
@@ -454,8 +454,9 @@ class History:
                 return Agent(agent_id, session_id, role_id, parent_agent_id)
         raise sqlite3.IntegrityError("could not allocate a unique agents.agent_id")
 
-    def agent(self, agent_id: str) -> Agent | None:
-        row = self._db.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+    def agent(self, agent_id: str, *, wait_for_lock: bool = True) -> Agent | None:
+        with nullcontext() if wait_for_lock else self._without_busy_wait():
+            row = self._db.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
         return Agent(**dict(row)) if row is not None else None
 
     def accept_delegation(self, parent_agent_id: str, parent_run_id: str, tool_call_id: str, *,
