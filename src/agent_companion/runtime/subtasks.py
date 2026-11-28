@@ -24,7 +24,7 @@ from .view_image import VIEW_IMAGE_TOOL
 
 
 _LOG = logging.getLogger(__name__)
-DELEGATE_TOOL_NAME = "delegate_subtask"
+DELEGATE_TOOL_NAME = "delegate_to_agent"
 AGENT_TOOL_NAMES = frozenset({
     SEND_TEXT_TOOL_NAME, SILENT_END_TOOL_NAME,
     DELEGATE_TOOL_NAME, SET_TIMER_TOOL_NAME, CANCEL_TIMER_TOOL_NAME, BASH_TOOL_NAME, VIEW_IMAGE_TOOL.spec.name,

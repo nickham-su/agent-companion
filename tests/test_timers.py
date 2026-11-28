@@ -85,7 +85,7 @@ class _Channel:
 def _register_then_finish(step, messages):
     if step == 1:
         return (ToolReady(ToolCall("register", SET_TIMER_TOOL_NAME,
-                                   '{"interval_seconds":2,"mode":"repeat","max_fires":3}')),)
+                                   '{"interval_seconds":30,"mode":"repeat","max_fires":3}')),)
     return (TextDelta("synthetic response"),)
 
 
@@ -106,13 +106,13 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_and_repeat_share_one_fired_envelope_with_terminal_state(self):
         tools, _, _, batches = self.make_tools()
-        single = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 2.5})
+        single = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30.5})
         repeat = await _execute(tools, SET_TIMER_TOOL_NAME,
-                                {"mode": "repeat", "interval_seconds": 3, "max_fires": 3, "message": ""})
+                                {"mode": "repeat", "interval_seconds": 31, "max_fires": 3, "message": ""})
         self.assertEqual([single["status"], repeat["status"]], ["accepted", "accepted"])
         self.assertRegex(single["timer_id"], r"^t-[0-9a-f]{10}-1$")
         self.assertEqual(repeat["timer_id"], single["timer_id"].rsplit("-", 1)[0] + "-2")
-        self.clock.advance(2)
+        self.clock.advance(30)
         self.assertEqual(batches, [])
         self.clock.advance(0.5)
         self.assertEqual([_event(item) for (item,) in batches], [{
@@ -121,8 +121,8 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
         }])
         self.clock.advance(100)  # 事件循环恢复时不补发积压的触发。
         self.assertEqual(len(batches), 2)
-        self.clock.advance(3)
-        self.clock.advance(3)
+        self.clock.advance(31)
+        self.clock.advance(31)
         self.clock.advance(100)
         self.assertEqual([_event(item) for (item,) in batches[1:]], [
             {"event": "timer_fired", "timer_id": repeat["timer_id"], "fire_count": index, "max_fires": 3,
@@ -145,13 +145,13 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(first.close)
             revoke = scheduler.bind(batches.append, on_revoke=first.close)
             tools = Tools(first.tools)
-            initial = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 1})
+            initial = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30})
             self.assertEqual(await _execute(tools, CANCEL_TIMER_TOOL_NAME, {"timer_id": initial["timer_id"]}),
                              {"status": "cancelled"})
-            expires = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 1})
-            self.clock.advance(1)
+            expires = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30})
+            self.clock.advance(30)
             self.assertEqual([_event(item)["timer_id"] for (item,) in batches], [expires["timer_id"]])
-            old = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 1})
+            old = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30})
             self.assertEqual([item["timer_id"] for item in (initial, expires, old)],
                              [f"t-a1b2c3d4e5-{count}" for count in range(1, 4)])
             revoke()
@@ -160,28 +160,27 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(rebound.close)
             scheduler.bind(batches.append, on_revoke=rebound.close)
             tools = Tools(rebound.tools)
-            fresh = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 1})
+            fresh = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30})
             self.assertEqual(fresh["timer_id"], "t-0a1b2c3d4e-1")
             for item in (initial, expires, old):
                 self.assertEqual(await _execute(tools, CANCEL_TIMER_TOOL_NAME, {"timer_id": item["timer_id"]}),
                                  {"status": "not_active"})
-            self.clock.advance(1)
+            self.clock.advance(30)
             self.assertEqual([_event(item)["timer_id"] for (item,) in batches],
                              [expires["timer_id"], fresh["timer_id"]])
 
     async def test_invalid_arguments_do_not_register_timers(self):
         tools, _, _, _ = self.make_tools()
-        invalid_sets = [{}, {"interval_seconds": 1, "extra": "synthetic"},
-                        *({"interval_seconds": value} for value in (True, "1", 0, -1, None, 10**400)),
+        invalid_sets = [{}, {"interval_seconds": 30, "extra": "synthetic"},
+                        *({"interval_seconds": value} for value in (True, "30", 0, -1, None, 10**400)),
                         '{"interval_seconds":1e309}', '{"interval_seconds":NaN}',
-                        *({"interval_seconds": 1, "mode": value} for value in (None, [], "Once", "loop")),
-                        {"interval_seconds": 1, "mode": "once", "max_fires": 1},
-                        {"interval_seconds": 1, "max_fires": None},
-                        {"interval_seconds": 1, "mode": "repeat"},
-                        {"interval_seconds": 0.999, "mode": "repeat", "max_fires": 1},
-                        *({"interval_seconds": 1, "mode": "repeat", "max_fires": value}
+                        *({"interval_seconds": 30, "mode": value} for value in (None, [], "Once", "loop")),
+                        {"interval_seconds": 30, "mode": "once", "max_fires": 1},
+                        {"interval_seconds": 30, "max_fires": None},
+                        {"interval_seconds": 30, "mode": "repeat"},
+                        *({"interval_seconds": 30, "mode": "repeat", "max_fires": value}
                           for value in (True, 0, -1, 1.0, "1", None, 101)),
-                        *({"interval_seconds": 1, "message": value} for value in (None, 123, []))]
+                        *({"interval_seconds": 30, "message": value} for value in (None, 123, []))]
         for args in invalid_sets:
             with self.subTest(args=args):
                 self.assertEqual(await _execute(tools, SET_TIMER_TOOL_NAME, args), {"error": "invalid_arguments"})
@@ -189,21 +188,32 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await _execute(tools, CANCEL_TIMER_TOOL_NAME, args), {"error": "invalid_arguments"})
         self.assertEqual(self.clock.handles, [])
 
+    async def test_interval_minimum_applies_to_both_modes(self):
+        tools, _, _, _ = self.make_tools()
+        spec = next(spec for spec in tools.specs if spec.name == SET_TIMER_TOOL_NAME)
+        self.assertEqual(spec.parameters["properties"]["interval_seconds"]["minimum"], 30)
+        for mode_args in ({}, {"mode": "repeat", "max_fires": 1}):
+            with self.subTest(mode=mode_args.get("mode", "once")):
+                rejected = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 29.9, **mode_args})
+                self.assertEqual(rejected, {"error": "invalid_arguments"})
+                accepted = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30, **mode_args})
+                self.assertEqual(accepted["status"], "accepted")
+
     async def test_repeat_accepts_exact_interval_and_count_bounds(self):
         tools, _, _, batches = self.make_tools()
         for count in (1, 100):
             result = await _execute(tools, SET_TIMER_TOOL_NAME,
-                                    {"interval_seconds": 1, "mode": "repeat", "max_fires": count})
+                                    {"interval_seconds": 30, "mode": "repeat", "max_fires": count})
             self.assertEqual(result["status"], "accepted")
-        self.clock.advance(1)
+        self.clock.advance(30)
         events = [_event(item) for (item,) in batches]
         self.assertEqual([(event["max_fires"], event["status"]) for event in events],
                          [(1, "completed"), (100, "active")])
 
     async def test_capacity_is_shared_by_modes_and_released_on_cancel_or_completion(self):
         tools, _, _, batches = self.make_tools()
-        repeat = {"interval_seconds": 1, "mode": "repeat", "max_fires": 2}
-        single = {"interval_seconds": 0.25}
+        repeat = {"interval_seconds": 31, "mode": "repeat", "max_fires": 2}
+        single = {"interval_seconds": 30.25}
         registrations = [await _execute(tools, SET_TIMER_TOOL_NAME, args) for args in (single, repeat) * 4]
         self.assertTrue(all(result["status"] == "accepted" for result in registrations))
         for args in (single, repeat):
@@ -217,7 +227,7 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replacement["status"], "accepted")
         self.assertEqual(await _execute(tools, SET_TIMER_TOOL_NAME, single), {"error": "timer_capacity_reached"})
 
-        self.clock.advance(0.25)
+        self.clock.advance(30.25)
         self.assertEqual([(_event(item)["timer_id"], _event(item)["status"]) for (item,) in batches],
                          [(result["timer_id"], "completed") for result in registrations[::2]])
         for _ in range(4):
@@ -228,10 +238,10 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
         tools, scheduler, _, batches = self.make_tools()
         other_tools, _, _, other_batches = self.make_tools("other")
         result = await _execute(tools, SET_TIMER_TOOL_NAME,
-                                {"interval_seconds": 1, "mode": "repeat", "max_fires": 3, "message": "合成内容"})
+                                {"interval_seconds": 30, "mode": "repeat", "max_fires": 3, "message": "合成内容"})
         args = {"timer_id": result["timer_id"]}
         scheduler.session_input(input_active=True)
-        self.clock.advance(1)
+        self.clock.advance(30)
         self.assertFalse(batches)
         self.assertEqual(await _execute(other_tools, CANCEL_TIMER_TOOL_NAME, args, session="other"),
                          {"status": "not_active"})
@@ -239,7 +249,7 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
                          {"status": "not_active"})
         self.assertEqual(await _execute(tools, CANCEL_TIMER_TOOL_NAME, args), {"status": "cancelled"})
         self.assertEqual(await _execute(tools, CANCEL_TIMER_TOOL_NAME, args), {"status": "not_active"})
-        self.clock.advance(10)
+        self.clock.advance(100)
         scheduler.session_input(input_active=False)
         (item,), = batches
         self.assertEqual((_event(item)["fire_count"], _event(item)["message"]), (1, "合成内容"))
@@ -247,11 +257,11 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_scheduler_rejection_stops_repeat_without_retry(self):
         tools, scheduler, revoke, batches = self.make_tools(close_on_unbind=False)
-        result = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 2, "mode": "repeat", "max_fires": 3})
+        result = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30, "mode": "repeat", "max_fires": 3})
         revoke()
-        self.clock.advance(2)
+        self.clock.advance(30)
         scheduler.bind(batches.append)
-        self.clock.advance(10)
+        self.clock.advance(100)
         self.assertEqual(self.clock.handles, [])
         self.assertFalse(batches)
         self.assertEqual(await _execute(tools, CANCEL_TIMER_TOOL_NAME, {"timer_id": result["timer_id"]}),
@@ -270,16 +280,16 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
         timers = Timers("main", scheduler.submit_internal)
         self.addCleanup(scheduler.bind(submit, on_revoke=timers.close))
         tools = Tools(timers.tools)
-        result = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 1, "mode": "repeat", "max_fires": 2})
+        result = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30, "mode": "repeat", "max_fires": 2})
         with self.assertLogs("agent_companion.session_scheduler", level="WARNING") as logs:
-            self.clock.advance(1)
+            self.clock.advance(30)
         self.assertIn("error_type=RuntimeError", logs.output[0])
         self.assertNotIn("synthetic callback body", logs.output[0])
         self.assertEqual(len(attempts), 1)
         self.assertFalse(delivered)
 
-        self.clock.advance(1)
-        self.clock.advance(10)
+        self.clock.advance(30)
+        self.clock.advance(100)
         scheduler.session_input()
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], (delivered[0],))
@@ -306,7 +316,7 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(runtime.last_failure)
                 self.assertEqual(len(model.requests), 2)
                 scheduler.session_input(input_active=True)
-                self.clock.advance(2)
+                self.clock.advance(30)
                 await asyncio.wait_for(runtime.wait_idle(), 2)
                 self.assertEqual(len(model.requests), 2)
                 scheduler.session_input(input_active=False)
@@ -317,14 +327,14 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tool_results["stop"], {"status": "cancelled"})
                 self.assertEqual(_event(model.requests[2][-1])["timer_id"], tool_results["register"]["timer_id"])
                 self.assertNotEqual(channel.replies[0][0], channel.replies[1][0])
-                self.clock.advance(10)
+                self.clock.advance(100)
                 self.assertEqual(len(model.requests), 4)
 
     async def test_silent_end_settles_timer_and_allows_later_wakeup(self):
         def answer(step, messages):
             if step == 1:
                 return (ToolReady(ToolCall("silent", SILENT_END_TOOL_NAME, "{}")),
-                        ToolReady(ToolCall("register", SET_TIMER_TOOL_NAME, '{"interval_seconds":2}')))
+                        ToolReady(ToolCall("register", SET_TIMER_TOOL_NAME, '{"interval_seconds":30}')))
             self.assertEqual(_event(messages[-1])["timer_id"], registered["timer_id"])
             return (TextDelta("定时器已唤醒新一轮"),)
 
@@ -343,7 +353,7 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
                 registered = json.loads(next(call.result for call in stored if call.id == "register"))
                 self.assertEqual(registered["status"], "accepted")
 
-                self.clock.advance(2)
+                self.clock.advance(30)
                 await asyncio.wait_for(runtime.wait_idle(), 2)
                 self.assertIsNone(runtime.last_failure)
                 (_, second) = history.outcomes("main")
@@ -355,14 +365,14 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
             last = messages[-1]
             if last.kind == "user" and last.text == "安排任务":
                 return (ToolReady(ToolCall("register", SET_TIMER_TOOL_NAME,
-                                           '{"interval_seconds":2,"message":"work"}')),)
+                                           '{"interval_seconds":30,"message":"work"}')),)
             if last.async_result is not None and last.async_result.kind == "timer_fired":
                 stage = _event(last)["message"]
                 delegate = ToolReady(ToolCall(f"delegate-{stage}", DELEGATE_TOOL_NAME,
                                                json.dumps({"agent": "general", "prompt": stage})))
                 if stage == "work":
                     return (delegate, ToolReady(ToolCall("rearm", SET_TIMER_TOOL_NAME,
-                                                         '{"interval_seconds":3,"message":"review"}')))
+                                                         '{"interval_seconds":31,"message":"review"}')))
                 return (delegate,)
             if last.kind == "user" and last.text in ("work", "review"):
                 return (TextDelta(f"finished {last.text}"),)
@@ -381,14 +391,14 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(tree.wait_idle(), 2)
                 self.assertEqual(set(parent_state(history)[0]), {"register"})
 
-                self.clock.advance(2)
+                self.clock.advance(30)
                 await asyncio.wait_for(tree.wait_idle(), 2)
                 results, _ = parent_state(history)
                 self.assertEqual(set(results), {"register", "delegate-work", "rearm"})
                 self.assertEqual(results["delegate-work"]["status"], "accepted")
                 self.assertEqual(results["rearm"]["status"], "accepted")
 
-                self.clock.advance(3)
+                self.clock.advance(31)
                 await asyncio.wait_for(tree.wait_idle(), 2)
                 results, events = parent_state(history)
                 self.assertEqual(results["delegate-review"]["status"], "accepted")
@@ -399,7 +409,7 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
     async def test_running_runtime_can_receive_timer_in_its_tool_continuation(self):
         def answer(step, messages):
             if step == 3:
-                self.clock.advance(2)
+                self.clock.advance(30)
                 return (TextDelta("before continuation"),
                         ToolReady(ToolCall("stop", CANCEL_TIMER_TOOL_NAME, json.dumps({"timer_id": timer_id}))))
             return _register_then_finish(step, messages)
@@ -441,18 +451,23 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
                 next_model = _Model(_register_then_finish)
                 async with running_agent(Settings(), history, next_model, _Channel(), session_id="main",
                                          schedulers=schedulers, roles=demo_roles()) as (runtime, _):
-                    self.clock.advance(10)
+                    self.clock.advance(100)
                     await asyncio.wait_for(runtime.wait_idle(), 2)
                     self.assertFalse(next_model.requests)
 
 
 class RealTimerTest(unittest.IsolatedAsyncioTestCase):
     async def test_event_loop_timer_reaches_scheduler(self):
-        received = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        received = loop.create_future()
         scheduler = SessionScheduler()
-        timers = Timers("main", scheduler.submit_internal)
-        self.addCleanup(scheduler.bind(received.set_result, on_revoke=timers.close))
-        result = await _execute(Tools(timers.tools), SET_TIMER_TOOL_NAME, {"interval_seconds": 0.001, "mode": "once"})
+        with patch("agent_companion.runtime.timers.get_running_loop") as timer_loop:
+            call_later = timer_loop.return_value.call_later
+            call_later.side_effect = lambda _delay, callback, *args: loop.call_later(0, callback, *args)
+            timers = Timers("main", scheduler.submit_internal)
+            self.addCleanup(scheduler.bind(received.set_result, on_revoke=timers.close))
+            result = await _execute(Tools(timers.tools), SET_TIMER_TOOL_NAME, {"interval_seconds": 30, "mode": "once"})
+        call_later.assert_called_once_with(30, timers._fire, result["timer_id"])
         self.assertFalse(received.done())
         item, = await asyncio.wait_for(received, 2)
         self.assertEqual(_event(item)["timer_id"], result["timer_id"])

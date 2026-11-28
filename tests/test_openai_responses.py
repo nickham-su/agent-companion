@@ -34,7 +34,7 @@ _KEY = "synthetic-model-test"
 _CIPHER = "synthetic-opaque-block"
 _PRIVATE_SUMMARY = "synthetic-provider-summary"
 _IMAGE = "data:image/png;base64,YQ=="
-_SPEC = ToolSpec("delegate_subtask", "synthetic local test function", {"type": "object"})
+_SPEC = ToolSpec("delegate_to_agent", "synthetic local test function", {"type": "object"})
 
 
 def _reason(item_id="rs_1", cipher=_CIPHER, *, summary=()):

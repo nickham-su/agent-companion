@@ -1056,18 +1056,24 @@ class BashRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_timer_wakes_runtime_and_can_start_bash(self):
         def answer(messages, names):
             if messages[-1].content == "schedule":
-                return (_call("register", name=SET_TIMER_TOOL_NAME, interval_seconds=0.03),)
+                return (_call("register", name=SET_TIMER_TOOL_NAME, interval_seconds=30),)
             if messages[-1].async_result is not None and messages[-1].async_result.kind == "timer_fired":
                 return (_call("timer-bash", command="printf fired"),)
             return (TextDelta("done"),)
 
         model = _Model(answer)
         roles = {"main": AgentRole(None, (SET_TIMER_TOOL_NAME, BASH_TOOL_NAME))}
-        async with running_agent(self.settings, self.history, model, _Channel(), session_id="main", roles=roles,
-                                 user=self.user) as (runtime, _):
-            runtime.submit_messages((MessageDelivery(Message("user", "schedule"), "trigger"),))
-            await _eventually(lambda: any("timer-bash" in _results(messages) for messages, _ in model.requests))
-            await asyncio.wait_for(runtime.wait_idle(), 3)
+        with patch("agent_companion.runtime.timers.get_running_loop") as timer_loop:
+            async with running_agent(self.settings, self.history, model, _Channel(), session_id="main", roles=roles,
+                                     user=self.user) as (runtime, _):
+                runtime.submit_messages((MessageDelivery(Message("user", "schedule"), "trigger"),))
+                await asyncio.wait_for(runtime.wait_idle(), 3)
+                call_later = timer_loop.return_value.call_later
+                call_later.assert_called_once()
+                delay, callback, *args = call_later.call_args.args
+                self.assertEqual(delay, 30)
+                callback(*args)
+                await asyncio.wait_for(runtime.wait_idle(), 3)
         self.assertEqual(_results(model.requests[-1][0])["timer-bash"]["stdout"], "fired")
 
     async def test_tree_synchronous_stop_rejects_queued_bash_without_cancelling_active_command(self):

@@ -17,7 +17,7 @@ _LOG = logging.getLogger(__name__)
 SET_TIMER_TOOL_NAME = "set_timer"
 CANCEL_TIMER_TOOL_NAME = "cancel_timer"
 _INVALID_ARGUMENTS = '{"error":"invalid_arguments"}'
-_MIN_REPEAT_INTERVAL = 1
+_MIN_INTERVAL_SECONDS = 30
 _MAX_REPEAT_FIRES = 100
 _MAX_ACTIVE_TIMERS = 8
 _SET_TIMER = ToolSpec(
@@ -28,8 +28,8 @@ _SET_TIMER = ToolSpec(
         "type": "object",
         "properties": {
             "interval_seconds": {
-                "type": "number", "exclusiveMinimum": 0,
-                "description": f"到第一次触发的间隔秒数；循环时也是后续间隔，且至少 {_MIN_REPEAT_INTERVAL} 秒",
+                "type": "number", "minimum": _MIN_INTERVAL_SECONDS,
+                "description": f"首次触发的等待秒数，至少 {_MIN_INTERVAL_SECONDS} 秒；循环时也是后续触发的间隔",
             },
             "mode": {"type": "string", "enum": ["once", "repeat"], "default": "once"},
             "max_fires": {"type": "integer", "minimum": 1, "maximum": _MAX_REPEAT_FIRES,
@@ -91,13 +91,12 @@ class Timers:
             interval = float(interval)
         except OverflowError:
             return _INVALID_ARGUMENTS
-        if not isfinite(interval) or interval <= 0:
+        if not isfinite(interval) or interval < _MIN_INTERVAL_SECONDS:
             return _INVALID_ARGUMENTS
         repeat = mode == "repeat"
         if repeat:
             max_fires = args.get("max_fires")
-            if (interval < _MIN_REPEAT_INTERVAL or type(max_fires) is not int
-                    or not 1 <= max_fires <= _MAX_REPEAT_FIRES):
+            if type(max_fires) is not int or not 1 <= max_fires <= _MAX_REPEAT_FIRES:
                 return _INVALID_ARGUMENTS
         else:
             if "max_fires" in args:

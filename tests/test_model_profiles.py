@@ -63,7 +63,7 @@ def _deep_reply(*, text=None, tool=None, reason="current reasoning", usage=10):
     if tool is not None:
         call_id, args = tool
         delta["tool_calls"] = [{"index": 0, "id": call_id, "type": "function", "function": {
-            "name": "delegate_subtask", "arguments": json.dumps(args),
+            "name": "delegate_to_agent", "arguments": json.dumps(args),
         }}]
     else:
         delta["content"] = text
@@ -89,7 +89,7 @@ class _Files:
 
     def role(self, role_id, header):
         path = self.agents / f"{role_id}.md"
-        path.write_text(f'+++\n{header}\ntools=["delegate_subtask"]\ndescription="test role"\n+++\n'
+        path.write_text(f'+++\n{header}\ntools=["delegate_to_agent"]\ndescription="test role"\n+++\n'
                         f'{role_id} instructions\n', encoding="utf-8")
 
     def settings(self):
