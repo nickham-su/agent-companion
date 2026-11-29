@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import wave
@@ -781,6 +782,39 @@ class FeishuBackgroundDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_poll_interval_switches_at_one_hour_and_only_after_current_sleep(self):
+        now, starts, waits = 100.0, [], []
+
+        async def poll_once():
+            nonlocal now
+            starts.append(now)
+            if now == 3740:
+                now += 23  # 跨过两个活跃刻度，下一轮仍对齐原有刻度。
+
+        async def sleep(delay):
+            nonlocal now
+            waits.append(delay)
+            wake_at = now + delay
+            if now == 3700:
+                # 慢速等待已经开始；中途收到输入，但仍睡到原定的下一轮。
+                now += delay / 2
+                poller.note_input()
+            now = wake_at
+            if len(waits) == 363:
+                raise asyncio.CancelledError
+
+        channel_module = "agent_companion.channels.feishu.channel"
+        with closing(History(":memory:")) as history, patch(f"{channel_module}.monotonic", side_effect=lambda: now):
+            poller = FeishuPoller(FeishuDiscovery("lark-cli", timeout=2), account=ChannelUser(_SELF), history=history,
+                                  notify_user=lambda user: None, private_started_ms=100_000)
+            with (patch.object(poller, "poll_once", poll_once),
+                  patch(f"{channel_module}.asyncio", SimpleNamespace(sleep=sleep)),
+                  self.assertRaises(asyncio.CancelledError)):
+                await poller.run()
+
+        self.assertEqual(starts, [*range(100, 3701, 10), 3730, 3740])
+        self.assertEqual(waits, [10] * 360 + [30, 10, 7])
+
     async def test_search_window_diagnostics_are_off_by_default(self):
         clock, runner = [110], _Runner()
         cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)

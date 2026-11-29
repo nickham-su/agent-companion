@@ -9,13 +9,15 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from test_agent_support import stored_delegation
 
 from agent_companion.__main__ import _serve
 from agent_companion.app import private_feishu_identity, run_feishu, running_agent
+from agent_companion.channels.feishu.channel import FeishuPoller
 from agent_companion.channels.feishu.cli import CliError, CommandResult, FeishuDiscovery
 from agent_companion.config import (ASRSettings, FeishuSettings, LLMProvider, MiniMaxConnection, ModelProfile, RuntimeSettings, Settings,
                                     load_settings)
@@ -141,14 +143,16 @@ class _Model:
 
 
 @asynccontextmanager
-async def _serve_private(settings, history, model, runner, clock, *, roles=None, use_configured_discovery=False):
+async def _serve_private(settings, history, model, runner, clock, *, asr=None, roles=None,
+                         use_configured_discovery=False):
     with (patch("agent_companion.app.time", side_effect=lambda: clock[0]),
           patch("agent_companion.feishu_private.time", side_effect=lambda: clock[0]),
           patch("agent_companion.channels.feishu.channel._POLL_SECONDS", 0.02),
           patch("agent_companion.app.running_agent", wraps=running_agent) as agents):
         discovery = None if use_configured_discovery else runner.discovery()
-        task = asyncio.create_task(run_feishu(settings, history, model, object(), discovery=discovery,
-                                              roles=demo_roles() if roles is None else roles))
+        asr = object() if asr is None else asr
+        task = asyncio.create_task(run_feishu(settings, history, model, asr, discovery=discovery,
+                                            roles=demo_roles() if roles is None else roles))
         try:
             yield agents
         finally:
@@ -173,6 +177,36 @@ class FeishuPrivateTests(unittest.IsolatedAsyncioTestCase):
         root = TemporaryDirectory(dir=Path.cwd())
         self.addCleanup(root.cleanup)
         self.settings = Settings(feishu=FeishuSettings(), workspace_root=Path(root.name))
+
+    async def test_private_text_and_voice_note_refresh_once_per_batch_on_the_account_poller(self):
+        runner, clock = self.runner, [100.0]
+        a, b = _CHATS[:2]
+        sa, sb = _SENDERS[:2]
+        asr = SimpleNamespace(transcribe=AsyncMock(return_value="语音条转写"))
+        with (closing(History(":memory:")) as history,
+              patch.object(FeishuPoller, "note_input", autospec=True) as note,
+              patch.object(FeishuDiscovery, "download", return_value=b"ID3" + bytes(10))):
+            async with _serve_private(self.settings, history, _Model(), runner, clock, asr=asr):
+                await asyncio.wait_for(runner.verified.wait(), 1)
+                runner.messages[a].extend((_message("a", a, sa, "第一条"), _message("b", a, sa, "第二条")))
+                clock[0] = 101
+                await _eventually(lambda: len(runner.sent[sa]) == 1)
+                note.assert_called_once()
+                poller = note.call_args.args[0]
+
+                runner.messages[b].append(_message("audio", b, sb, {"file_key": "file_synthetic"},
+                                                   stamp=101_500, kind="audio"))
+                clock[0] = 102
+                await _eventually(lambda: runner.sent[sb] == ["reply: 语音条转写"])
+                asr.transcribe.assert_awaited_once()
+                self.assertEqual([call.args for call in note.call_args_list], [(poller,), (poller,)])
+
+                post = {"content": [[{"tag": "img"}]]}
+                runner.messages[a].append(_message("post", a, sa, post, stamp=102_500, kind="post"))
+                clock[0] = 103
+                await _eventually(lambda: runner.sent[sa][-1] == "reply: 图片不可用" and
+                                  runner.queries.count((100, 103)) >= 2)
+                self.assertEqual(note.call_count, 2)  # 图片占位及回看命中都不刷新。
 
     async def test_configuration_and_database_ownership(self):
         with TemporaryDirectory() as tmp:

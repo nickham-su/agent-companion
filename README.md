@@ -120,7 +120,7 @@ python scripts/build_source_zip.py
 
 程序会在数据库旁创建 `<数据库文件名>.runtime-lock`，用于区分在途和已中断的工具调用。同进程按回复识别写入者，跨进程持锁时对未结算回复作保守判断；文件在退出后仍可保留，不表示仍有进程持锁。运行中不要删除或替换锁文件。如果要原地重建数据库，请先停止所有使用该库的进程，再备份或移走旧库后重新启动。
 
-每个账号约每 10 秒执行一轮[全局搜索](https://open.feishu.cn/document/server-docs/im-v1/message/search)，用空关键词和一对一私聊、真人发送、固定时间窗口筛选。正常空闲时每轮只有一次搜索。水位回看 120 秒；消息若更晚才被搜索收录，仍可能漏收，没有旧轮询兜底。
+每个账号启动后约每 10 秒执行一轮[全局搜索](https://open.feishu.cn/document/server-docs/im-v1/message/search)。连续 1 小时未收到普通私聊文字、成功的语音条转写或有效的实时通话转写时，消息轮询改为每 30 秒一次；收到上述输入后，下一次安排轮询时恢复 10 秒，不打断已开始的等待。来电检测不受影响。搜索用空关键词和一对一私聊、真人发送、固定时间窗口筛选。正常空闲时每轮只有一次搜索。水位回看 120 秒；消息若更晚才被搜索收录，仍可能漏收，没有旧轮询兜底。
 
 逐轮搜索摘要默认关闭，即使启用 `DEBUG` 也不输出。需要排查时，将 [`channel.py`](src/agent_companion/channels/feishu/channel.py) 的 `_LOG_SEARCH_WINDOWS` 改为 `True`，设置 `log_level = "DEBUG"` 并重启。`Feishu search window` 中，`outcome=ok` 且 `returned=0` 表示搜索成功但没有结果，`filtered`、`duplicates` 区分过滤与去重。若 `outcome=failed`，`stage` 指出失败阶段，有可用的 CLI 错误分类和错误码时也会记录。搜到新消息后，用 `Feishu inbox recorded` 的 `accepted`、`discarded`、`deferred` 看有多少条入库、跳过或等待重试。搜索时间范围用 UTC，不记录消息正文或飞书 ID。
 

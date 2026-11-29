@@ -32,9 +32,10 @@ _OpenAgent = Callable[[Agent, FeishuChannel, ChannelUser], AbstractAsyncContextM
 
 class _Route:
     def __init__(self, discovery: FeishuDiscovery, user: ChannelUser, *, history: History, open_agent: _OpenAgent,
-                 schedulers: SessionSchedulers, inputs: FeishuInput) -> None:
+                 schedulers: SessionSchedulers, inputs: FeishuInput, on_text_input: Callable[[], None]) -> None:
         self._history = history
         self._inputs = inputs
+        self._on_text_input = on_text_input
         self._user = user
         self._session_id = private_session_id(user)
         self._schedulers = schedulers
@@ -120,12 +121,15 @@ class _Route:
         scheduler = self._scheduler
         if self._closed or self._stop_call != stop or scheduler is None:
             return
-        deliveries = ((MessageDelivery(Message("user", text), "trigger", voice_transcript=bool(text.strip())),)
+        has_transcript = bool(text and text.strip())
+        deliveries = ((MessageDelivery(Message("user", text), "trigger", voice_transcript=has_transcript),)
                       if text else ())
         can_wake = self._can_wake_call
         empty = text == "" and input_active is False and can_wake is not None and self._inbox_empty()
         if scheduler.call_input(stop, deliveries, input_active=input_active, empty_transcript=empty,
                                 can_wake=can_wake if empty else None) and text:
+            if has_transcript:
+                self._on_text_input()
             self.channel.enqueue_transcript(text)
 
     def _inbox_empty(self) -> bool:
@@ -179,7 +183,7 @@ class _Route:
                         try:
                             while not self._inbound_stopped() and await self._inputs.process_next(
                                     self._user, self.channel, prepare=self.prepare_agent, submit=self._submit_messages,
-                                    stopped=self._inbound_stopped):
+                                    stopped=self._inbound_stopped, on_text_input=self._on_text_input):
                                 await asyncio.sleep(0)
                         except FeishuRawConfirmationUnresolved:
                             self._inbound_paused = True
@@ -216,7 +220,7 @@ async def run_private_chats(discovery: FeishuDiscovery, history: History, asr: F
             route = routes.get(user)
             if route is None:
                 route = _Route(discovery, user, history=history, open_agent=open_agent,
-                               schedulers=schedulers, inputs=inputs)
+                               schedulers=schedulers, inputs=inputs, on_text_input=poller.note_input)
                 routes[user] = route
                 tasks.append(group.create_task(route.run()))
             return route

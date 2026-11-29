@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from test_agent_support import stored_delegation
 
 from agent_companion.app import run_feishu, running_agent
+from agent_companion.channels.feishu.channel import FeishuPoller
 from agent_companion.channels.feishu.cli import CliError, CommandResult, FeishuDiscovery
 from agent_companion.channels.feishu.macos_calls import DesktopCallError, MacCallDesktop, RingingWindow, WindowIdentity
 from agent_companion.config import ASRSettings, FeishuSettings, MiniMaxConnection, Settings
@@ -22,6 +23,7 @@ from agent_companion.protocol import (ChannelUser, DeliveryStatus, Message, Mess
                                       TextDelta, ToolCall, ToolReady, UserSource)
 from agent_companion.runtime.send_text import SEND_TEXT_TOOL_NAME
 from agent_companion.runtime.subtasks import DELEGATE_TOOL_NAME, demo_roles
+from agent_companion.session_scheduler import SessionSchedulers
 from agent_companion.speech.asr import AsrError
 from agent_companion.speech.vad import INPUT_FRAMES, INPUT_RATE
 from agent_companion.speech.voice import VoiceChannel
@@ -305,6 +307,36 @@ def _reply_deliveries(history, session):
     return [row for row in history.outcomes(session) if row.delivery_status is not None]
 
 
+class CallInputTests(unittest.TestCase):
+    def test_whitespace_and_rejected_transcript_do_not_refresh_polling(self):
+        note, submit, stop = Mock(), Mock(), Mock()
+        schedulers = SessionSchedulers()
+        user = ChannelUser(_SENDERS[0])
+        route = _Route(_Runner().discovery(), user, history=Mock(), open_agent=Mock(),
+                       schedulers=schedulers, inputs=Mock(), on_text_input=note)
+        scheduler = route._scheduler = schedulers.get_or_create(_session(user.key))
+        scheduler.bind(submit)
+        self.assertTrue(route.watch_call(stop))
+        scheduler.call_started(stop)
+
+        whitespace = " \t\n"
+        with patch.object(route.channel, "enqueue_transcript") as echo:
+            route.call_input(stop, whitespace, False)
+            submit.assert_called_once_with((MessageDelivery(Message("user", whitespace), "trigger"),))
+            echo.assert_called_once_with(whitespace)
+            note.assert_not_called()
+
+        scheduler.call_ended(stop)  # 只解除调度器绑定，让非空转写确实走到拒绝路径。
+        submit.reset_mock()
+        with (patch.object(scheduler, "call_input", wraps=scheduler.call_input) as schedule,
+              patch.object(route.channel, "enqueue_transcript") as echo):
+            route.call_input(stop, "被拒绝的转写", False)
+            schedule.assert_called_once()
+            submit.assert_not_called()
+            echo.assert_not_called()
+            note.assert_not_called()
+
+
 class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.runner = _CallRunner()
@@ -402,7 +434,8 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
                 requests.append(tuple(messages))
                 yield TextDelta("模型应答。")
 
-        with patch("agent_companion.feishu_calls.datetime") as clock:
+        with (patch("agent_companion.feishu_calls.datetime") as clock,
+              patch.object(FeishuPoller, "note_input", autospec=True) as note):
             clock.now.return_value.astimezone.return_value = connected
             async with self._serve(Model(), tts=tts, copy=False, observe_state=True) as (history, _):
                 self.desktop.ring(sender, 1)
@@ -423,9 +456,11 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
                                   history.tail(session, 1)[0].message == end_message)
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(len(history.outcomes(session)), 1)
+                note.assert_not_called()  # 接通／挂断不是有效输入。
 
                 self._text(0, "稍后发来的文字")
                 await _eventually(lambda: self.runner.sent[sender] == ["模型应答。"])
+                note.assert_called_once()
                 self.assertEqual(requests[1], (start_message, Message("assistant", "模型应答。"), end_message,
                                                Message("user", "稍后发来的文字")))
                 self.assertEqual([row.message for row in history.read_after(session)
@@ -1151,7 +1186,7 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
         session = _session(sender)
         original = Message("user", "最初输入")
         for scenario in ("confirmed", "unconfirmed", "not_played", "queued_text", "transcript", "hangup"):
-            with self.subTest(scenario=scenario):
+            with self.subTest(scenario=scenario), patch.object(FeishuPoller, "note_input", autospec=True) as note:
                 # 每种时序用独立的离线通话和收件箱。
                 self.setUp()
                 tts = _TTS()
@@ -1213,6 +1248,8 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(trigger.call_count, int(scenario in ("confirmed", "unconfirmed")))
                     if scenario != "transcript":
                         self.assertFalse(self.runner.posts)
+                    # 最初的文字算一次，另外只计排队文字或非空转写，不计静音和空转写。
+                    self.assertEqual(note.call_count, 1 + int(scenario in ("queued_text", "transcript")))
 
     @asynccontextmanager
     async def _interrupted_call_waiting_for_empty_asr(self):

@@ -11,7 +11,7 @@ import json
 import logging
 from pathlib import Path
 from sqlite3 import OperationalError
-from time import time
+from time import monotonic, time
 from typing import Literal
 
 from ...images import MAX_MEDIA_BYTES
@@ -28,6 +28,8 @@ from .messages import NORMALIZE_ERRORS, SUPPORTED_TYPES, IncomingMessage, Messag
 _LOG = logging.getLogger(__name__)
 _LOG_SEARCH_WINDOWS = False  # 逐轮搜索摘要只在临时排查时启用。
 _POLL_SECONDS = 10
+_IDLE_POLL_SECONDS = 30
+_IDLE_AFTER_SECONDS = 3600
 _OVERLAP_SECONDS = 120
 _MAX_DETAIL_BATCHES = 10
 _MAX_SCAN_SECONDS = 3600
@@ -251,7 +253,9 @@ class FeishuInput:
         self._batch_budget = batch_budget
         self._media_slots = asyncio.Semaphore(_MAX_MEDIA_WORKERS)
 
-    async def _prepare_batch(self, user: ChannelUser, batch_id: int) -> tuple[tuple[MessageDelivery, ...], list[str | None]]:
+    async def _prepare_batch(
+        self, user: ChannelUser, batch_id: int,
+    ) -> tuple[tuple[MessageDelivery, ...], list[str | None], bool]:
         received = []
         audio = []
         for row in self._history.read_feishu_raw(user.key, batch_id):
@@ -269,11 +273,14 @@ class FeishuInput:
         workspace = Workspace.for_user(self._workspace_root, user.key)
         messages = await self._normalizer.finish(received, workspace, budget=self._batch_budget)
         deliveries = tuple(MessageDelivery(message, "trigger") for message in messages)
+        # 只有普通文字和成功转写是 str；组装消息后，单段图片占位也可能表现为文字。
+        has_text = any(isinstance(item, str) for item in received)
         # 只保留已保存的引用，不在确认退避期间保留媒体原始字节。
-        return deliveries, audio
+        return deliveries, audio, has_text
 
     async def process_next(self, user: ChannelUser, channel: FeishuChannel, *, prepare: Callable[[], Awaitable[bool]],
-                           submit: Callable[[tuple[MessageDelivery, ...]], None], stopped: Callable[[], bool]) -> bool:
+                           submit: Callable[[tuple[MessageDelivery, ...]], None], stopped: Callable[[], bool],
+                           on_text_input: Callable[[], None] | None = None) -> bool:
         pending = self._history.next_feishu_raw(user.key)
         if pending is None:
             return False
@@ -282,7 +289,7 @@ class FeishuInput:
         async with self._media_slots if has_media else nullcontext():
             if stopped():
                 return False
-            deliveries, audio = await self._prepare_batch(user, batch_id)
+            deliveries, audio, has_text = await self._prepare_batch(user, batch_id)
             ready = not deliveries  # 空批只确认原始记录，不为它注册 Agent。
             warned = False
             while not stopped():
@@ -306,6 +313,8 @@ class FeishuInput:
                     # 确认后直接交接，不 yield，也不因为下游异常回到原始批次的重试循环。
                     if deliveries:
                         submit(deliveries)
+                        if has_text and on_text_input is not None:
+                            on_text_input()
                     break
             else:
                 return False
@@ -352,10 +361,14 @@ class FeishuPoller:
         self._history = history
         self._before_close = before_close
         self._clock = clock
+        self._last_input_at = monotonic()
         self._poll_lock = asyncio.Lock()
         self._window: _ScanWindow | None = None
         self._right_segments: list[_ScanWindow] = []
         self._scan_retry_at = 0
+
+    def note_input(self) -> None:
+        self._last_input_at = monotonic()
 
     def _submit_pending(self) -> None:
         for key in self._history.pending_feishu_users():
@@ -604,9 +617,9 @@ class FeishuPoller:
 
     async def run(self) -> None:
         """不重叠轮询，长批次完成后跳过错过的时钟刻度。"""
-        loop = asyncio.get_running_loop()
-        next_tick = loop.time()
-        _LOG.info("Feishu global search started; interval_s=%d overlap_s=%d", _POLL_SECONDS, _OVERLAP_SECONDS)
+        next_tick = monotonic()
+        _LOG.info("Feishu global search started; interval_s=%d idle_interval_s=%d idle_after_s=%d overlap_s=%d",
+                  _POLL_SECONDS, _IDLE_POLL_SECONDS, _IDLE_AFTER_SECONDS, _OVERLAP_SECONDS)
         try:
             while True:
                 try:
@@ -619,11 +632,12 @@ class FeishuPoller:
                                    getattr(exc, "sqlite_errorcode", None))
                         raise
                     _LOG.warning("Feishu private inbox storage busy; retrying on next poll")
-                next_tick += _POLL_SECONDS
-                now = loop.time()
+                now = monotonic()
+                interval = _IDLE_POLL_SECONDS if now - self._last_input_at >= _IDLE_AFTER_SECONDS else _POLL_SECONDS
+                next_tick += interval
                 if next_tick < now:
-                    next_tick += (int((now - next_tick) // _POLL_SECONDS) + 1) * _POLL_SECONDS
-                await asyncio.sleep(max(0, next_tick - loop.time()))
+                    next_tick += (int((now - next_tick) // interval) + 1) * interval
+                await asyncio.sleep(max(0, next_tick - monotonic()))
         finally:
             if self._before_close is not None:
                 self._before_close()  # 同步关闭所有用户的入口与发送队列。
