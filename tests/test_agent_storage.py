@@ -189,6 +189,48 @@ class AgentStorageTests(unittest.TestCase):
             self.assertEqual(history._db.execute("SELECT count(*) FROM agents").fetchone()[0], 4)
             self.assertEqual(history._db.execute("SELECT count(*) FROM delegations").fetchone()[0], 3)
 
+    def test_singleton_delegations_are_atomic_across_connections_and_scoped_to_parent_and_role(self) -> None:
+        roles = {"review": True, "research": True}
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "history.db"
+            with closing(History(path)) as history:
+                parent = history.ensure_main_agent("parent")
+                other = history.ensure_main_agent("other")
+                _start(history, parent.agent_id, "parent-run")
+                _start(history, other.agent_id, "other-run")
+            ready = Barrier(2)
+
+            def delegate(call_id):
+                with closing(History(path)) as history:
+                    ready.wait(timeout=5)
+                    return history.accept_delegation(parent.agent_id, "parent-run", call_id,
+                                                     role_id="review", role_singletons=roles)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first, second = pool.submit(delegate, "first"), pool.submit(delegate, "second")
+                child, first_job = first.result(timeout=10)
+                reused, second_job = second.result(timeout=10)
+
+            self.assertEqual(reused, child)
+            self.assertNotEqual(first_job.delegation_id, second_job.delegation_id)
+            with closing(History(path)) as history:
+                for job, call_id in ((first_job, "first"), (second_job, "second")):
+                    self.assertEqual(history.delegation(job.delegation_id), job)
+                    self.assertEqual((job.agent_id, job.tool_call_id), (child.agent_id, call_id))
+                explicit, third_job = history.accept_delegation(parent.agent_id, "parent-run", "third",
+                                                               agent_id=child.agent_id, role_singletons=roles)
+                self.assertEqual(explicit, child)
+                self.assertEqual(third_job.agent_id, child.agent_id)
+                self.assertIsNone(history.accept_delegation(other.agent_id, "other-run", "outside",
+                                                            agent_id=child.agent_id, role_singletons=roles))
+                separate, _ = history.accept_delegation(other.agent_id, "other-run", "other-review",
+                                                        role_id="review", role_singletons=roles)
+                research, _ = history.accept_delegation(parent.agent_id, "parent-run", "research",
+                                                        role_id="research", role_singletons=roles)
+                self.assertEqual(len({child.agent_id, separate.agent_id, research.agent_id}), 3)
+                self.assertEqual(len({child.session_id, separate.session_id, research.session_id}), 3)
+                self.assertEqual(history._db.execute("SELECT count(*) FROM agents").fetchone()[0], 5)
+
     def test_child_creation_rolls_back_on_failed_acceptance(self) -> None:
         with closing(History(":memory:")) as history:
             parent = history.ensure_main_agent("parent")

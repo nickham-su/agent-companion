@@ -1,7 +1,7 @@
 """SQLite 中的 Agent、会话历史、摘要和投递记录。"""
 
 from base64 import b64decode, b64encode
-from collections.abc import Callable, Iterable, Iterator, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 import json
@@ -288,6 +288,14 @@ class DatabaseFormatError(ValueError):
     """数据库不是空库或当前支持的版本。"""
 
 
+class AgentRoleUnavailable(ValueError):
+    """委派目标的角色不在当前配置中。"""
+
+
+class SingletonAgentConflict(ValueError):
+    """同一直属父 Agent 下有多个该单例角色的实例。"""
+
+
 class SummaryWriteError(Exception):
     """摘要写入未提交，可以继续使用已存历史。"""
 
@@ -460,21 +468,37 @@ class History:
         return Agent(**dict(row)) if row is not None else None
 
     def accept_delegation(self, parent_agent_id: str, parent_run_id: str, tool_call_id: str, *,
-                          role_id: str | None = None, agent_id: str | None = None) -> tuple[Agent, Delegation] | None:
-        """原子建立子 Agent 和委派，或复用直属子 Agent；非直属/未知目标返回 None。"""
+                          role_id: str | None = None, agent_id: str | None = None,
+                          role_singletons: Mapping[str, bool] | None = None) -> tuple[Agent, Delegation] | None:
+        """原子定位或建立直属子 Agent 并记录委派；未知或非直属 ID 返回 None。
+
+        提供角色与单例设置的快照时，同时校验角色可用性和单例约束。
+        """
         if (role_id is None) == (agent_id is None) or role_id in ("", "main"):
             raise ValueError("invalid delegation target")
         with self._input_transaction(retryable_io=False):
             self._db.execute("BEGIN IMMEDIATE")
             if not self._agent_run_active(parent_agent_id, parent_run_id):
                 raise ValueError("delegation requires an active parent run")
-            if role_id is not None:
-                child = self._insert_agent(f"child-{uuid4().hex}", role_id, parent_agent_id)
-            else:
-                assert agent_id is not None
+            child = None
+            if agent_id is not None:
                 child = self.agent(agent_id)
                 if child is None or child.parent_agent_id != parent_agent_id:
                     return None
+                role_id = child.role_id
+            assert role_id is not None
+            if role_singletons is not None:
+                if role_id not in role_singletons:
+                    raise AgentRoleUnavailable("delegation target role is not configured")
+                if role_singletons[role_id]:
+                    matches = self._db.execute("SELECT * FROM agents WHERE parent_agent_id = ? AND role_id = ? LIMIT 2",
+                                               (parent_agent_id, role_id)).fetchall()
+                    if len(matches) > 1:
+                        raise SingletonAgentConflict("multiple children match the singleton role")
+                    if child is None and matches:
+                        child = Agent(**dict(matches[0]))
+            if child is None:
+                child = self._insert_agent(f"child-{uuid4().hex}", role_id, parent_agent_id)
             delegation = Delegation(f"delegation-{uuid4().hex}", child.agent_id, parent_agent_id, parent_run_id,
                                     tool_call_id, time(), "queued")
             self._db.execute("INSERT INTO delegations"

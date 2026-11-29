@@ -222,6 +222,7 @@ MiniMax 流式合成也可能以 HTTP 200 返回 JSON 业务错误而不是 SSE�
 
 - `main.md` 是主角色。要添加子角色，将 `sub.example.md` 复制为 `review.md` 等实际文件；去掉 `.md` 的文件名就是角色 ID。
 - 每个文件开头用两行独占的 `+++` 包围 TOML 头部：`model_id` 必须指向已定义的 `[models.llm.<ID>]`，没有默认、继承或角色级字段覆盖；`tools` 必须是工具名数组，可填 `delegate_to_agent`、`get_agent_status`、`set_timer`、`cancel_timer`、`bash`、`view_image`、`send_text`、`silent_end`，或填 `[]` 不启用工具；`description` 是角色分工，子角色必填非空描述，主角色可省略。只有主角色也能启动。`tools` 是该角色工具权限的唯一来源：配置的工具会提供给模型，未配置的不能执行，不按本轮输入来源另行授权。
+- 子角色可在头部配置 `singleton = true`，使每个直属父 Agent 只使用该角色的一个实例。该字段只接受 TOML 布尔值，省略时为 `false`；`main.md` 不得配置此字段。从多实例切换到单例时，请使用新数据库；程序不会迁移、合并或删除既有实例。
 - 结束分隔线后的 Markdown 正文原样作为该角色的系统提示词，包括空行与换行。角色文件限 32 KiB，格式或工具名无效会在启动时报告对应文件。**角色正文和用于选择子角色的描述会发给模型服务，不要放入密钥、凭据或隐私信息，只在可信工作目录启动。**
 
 ### 静默结束本轮
@@ -257,7 +258,9 @@ MiniMax 流式合成也可能以 HTTP 200 返回 JSON 业务错误而不是 SSE�
 
 每条回复首次交接时单独选路，工具续轮的回复也一样：语音按回执结算，飞书文字落库后后台发送。按 `ReplyInfo` 区分回复、运行和会话；其中时间戳是模型请求开始前的事件循环单调时间。纯工具响应不投递。SQLite 先记录已接受的工具调用，再执行并按调用 ID 写入原有文本结果；确认正文和投递回执在同一助理记录上结算。仍在写入的调用组不投影或压缩；确认已中断且缺少结果时，仅在请求中补「未获得结果，执行状态未知」，不写回、不自动重跑。回复写入不自动重发已中断的外部发送。
 
-允许使用 `delegate_to_agent` 的 Agent 可以用 `agent` 选角色创建子 Agent，或用 `agent_id` 复用已有的直属子 Agent，两种方式都须传 `prompt`。受理立即返回 `status: accepted` 和 `agent_id`，不等待结果。新建 Agent 的 ID 形式为 `a-7c3e9b2f`。每个 Agent 串行处理输入，不同 Agent 可并行。新委派和下级回复与其他消息走同一 FIFO。投递前标记 `trigger`（可以启动运行）或 `record`（只记录），标记不写入历史。Runtime 在既有安全点按原序写完一批，才决定是否请求模型：工具已结算且允许续轮时沿用本次运行，已结束或空闲时只有有效 `trigger` 才新开运行。子 Agent 的每轮最终回复或错误发至直属父级，一次委派可收到多次回投。模型只看到来源 `agent_id`、状态及正文或错误。
+`delegate_to_agent` 必须传 `prompt`，并且在 `agent`（按角色委派）和 `agent_id`（复用已有直属子 Agent）之间二选一。按角色委派时，普通角色每次新建；单例角色首次创建，之后始终复用同一直属子 Agent 的 ID、Session 和历史，重启后也不变。不同直属父 Agent 不共享单例。如果同一父级下已存在多个该单例角色的实例，两种调用方式都会返回 `singleton_agent_conflict`，不会任选一个实例执行。
+
+每次委派单独记录，受理立即返回 `status: accepted` 和 `agent_id`，不等待结果。新建 Agent 的 ID 形式为 `a-7c3e9b2f`。每个 Agent 串行处理输入，不同 Agent 可并行。新委派和下级回复与其他消息走同一 FIFO。投递前标记 `trigger`（可以启动运行）或 `record`（只记录），标记不写入历史。Runtime 在既有安全点按原序写完一批，才决定是否请求模型：工具已结算且允许续轮时沿用本次运行，已结束或空闲时只有有效 `trigger` 才新开运行。子 Agent 的每轮最终回复或错误发至直属父级，一次委派可收到多次回投。模型只看到来源 `agent_id`、状态及正文或错误。
 
 角色 `tools` 包含 `get_agent_status` 时，可以用 `agent_id` 查询直属子 Agent；该工具不随 `delegate_to_agent` 自动启用。查询立即返回 `agent_id`、`status`、`run_id`、`completed_tool_rounds`。有活动运行时为 `running`；否则 Runtime 中有待处理输入则为 `queued`，没有则为 `idle`。`run_id` 只用于比较两次快照是否属于同一次运行。模型正常完成且回复结算成功时，同一回复中的多个工具只计一轮；`completed_tool_rounds` 从 `0` 开始，仅供参考，没变化不代表卡住。`queued` 和 `idle` 的运行 ID 和轮数均为 `null`。重启后尚未绑定的直属子 Agent 返回 `idle`，查询不会创建 Runtime 或补跑任务。
 

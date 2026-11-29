@@ -54,10 +54,12 @@ class _RoleFiles:
         self.agents.mkdir(parents=True)
         (self.workdir / "AGENTS.md").write_text("排除旧指令", encoding="utf-8")
 
-    def write_role(self, role, body, *, tools=(), description=None, newline="\n"):
+    def write_role(self, role, body, *, tools=(), description=None, singleton=None, newline="\n"):
         lines = ["+++", f"tools = {json.dumps(tools)}", 'model_id = "chat"']
         if description is not None:
             lines.append(f"description = {json.dumps(description, ensure_ascii=False)}")
+        if singleton is not None:
+            lines.append(f"singleton = {json.dumps(singleton)}")
         lines.extend(("+++", ""))
         path = self.agents / f"{role}.md"
         path.write_bytes((newline.join(lines) + body).encode("utf-8"))
@@ -71,6 +73,23 @@ class RoleFileTests(_RoleFiles, unittest.TestCase):
         roles = load_roles(self.workdir)
         self.assertEqual(roles["main"].tools, ("delegate_to_agent",))
         self.assertEqual(roles["review"].tools, ("get_agent_status",))
+
+    def test_singleton_defaults_to_false_and_accepts_only_child_role_booleans(self):
+        self.write_role("main", "主角色")
+        self.write_role("default", "子角色", description="默认")
+        self.write_role("multiple", "子角色", description="多实例", singleton=False)
+        self.write_role("review", "子角色", description="单例", singleton=True)
+        self.assertEqual({name: role.singleton for name, role in load_roles(self.workdir).items()},
+                         {"main": False, "default": False, "multiple": False, "review": True})
+        for invalid in (1, 0, "true", []):
+            with self.subTest(invalid=invalid):
+                self.write_role("multiple", "子角色", description="多实例", singleton=invalid)
+                self.assert_config_error("singleton 必须为布尔值", name="agents/multiple.md")
+        self.write_role("multiple", "子角色", description="多实例", singleton=False)
+        for setting in (False, True):
+            with self.subTest(main_singleton=setting):
+                self.write_role("main", "主角色", singleton=setting)
+                self.assert_config_error("singleton 仅适用于子角色", name="agents/main.md")
 
     def test_silent_end_requires_each_role_to_opt_in(self):
         self.write_role("main", "主角色")
@@ -189,7 +208,7 @@ class RoleRuntimeTests(_RoleFiles, unittest.IsolatedAsyncioTestCase):
         main_body = "\r\n# 主提示\r\n\r\n---\r\n+++\r\n尾行\r\n"
         self.write_role("main", main_body, tools=(DELEGATE_TOOL_NAME,), newline="\r\n")
         self.write_role("research", "调研提示\n", tools=(DELEGATE_TOOL_NAME,), description="收集证据")
-        self.write_role("review", "审阅提示\r\n", description="检查缺遗漏")
+        self.write_role("review", "审阅提示\r\n", description="检查缺遗漏", singleton=True)
         (self.agents / "ignored.example.md").write_bytes(b"\xff")
         (self.agents / "notes.txt").write_bytes(b"\xff")
         (self.agents / "nested").mkdir()
@@ -250,8 +269,9 @@ class RoleRuntimeTests(_RoleFiles, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(openai["instructions"], main_body)
         for spec in (deepseek["tools"][0]["function"], openai["tools"][0]):
             self.assertEqual(spec["parameters"]["properties"]["agent"]["enum"], ["research", "review"])
-            self.assertIn("research：收集证据", spec["description"])
-            self.assertIn("review：检查缺遗漏", spec["description"])
+            self.assertIn("research：收集证据；review：检查缺遗漏（单例）", spec["description"])
+            self.assertIn("普通角色每次新建", spec["description"])
+            self.assertIn("同一直属父 Agent 下首次创建，之后总是复用", spec["description"])
 
     async def test_main_only_exposes_configured_delegation_without_empty_enum_or_legacy_prompt(self):
         self.write_role("main", "", tools=(DELEGATE_TOOL_NAME,))
@@ -276,6 +296,38 @@ class RoleRuntimeTests(_RoleFiles, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec["name"], DELEGATE_TOOL_NAME)
         self.assertNotIn("enum", spec["parameters"]["properties"]["agent"])
         self.assertIn("当前没有可用于创建子 Agent 的角色", spec["description"])
+
+    async def test_singleton_by_role_reuses_agent_and_model_history_after_restart(self):
+        self.write_role("main", "主提示", tools=(DELEGATE_TOOL_NAME,))
+        self.write_role("review", "审阅提示", description="审阅", singleton=True)
+        database = self.workdir / "history.sqlite3"
+
+        def respond(messages):
+            match messages[-1].content:
+                case "创建":
+                    return [_call("first", agent="review", prompt="首次输入")]
+                case "继续":
+                    return [_call("second", agent="review", prompt="继续输入")]
+                case "首次输入":
+                    return [TextDelta("首次回复")]
+            return [TextDelta("完成")]
+
+        children = []
+        for text, call_id in (("创建", "first"), ("继续", "second")):
+            model = Model(respond)
+            with closing(History(database)) as history:
+                async with running_agent(Settings(), history, model, Sink(), session_id="main",
+                                         roles=load_roles(self.workdir)) as (runtime, tree):
+                    await self.turn(runtime, tree, text)
+                calls = {call.id: json.loads(call.result)
+                         for call in tool_calls(row.message for row in history.read_after("main"))}
+                self.assertEqual(calls[call_id]["status"], "accepted")
+                children.append(history.agent(calls[call_id]["agent_id"]))
+
+        self.assertIsNotNone(children[0])
+        self.assertEqual(children[0], children[1])
+        (messages,) = (messages for messages, _, instructions in model.requests if instructions == "审阅提示")
+        self.assertEqual([message.content for message in messages], ["首次输入", "首次回复", "继续输入"])
 
     async def test_role_changes_and_missing_file_take_effect_after_restart(self):
         self.write_role("main", "主提示", tools=(DELEGATE_TOOL_NAME,))

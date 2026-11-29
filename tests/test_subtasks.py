@@ -4,7 +4,7 @@ from dataclasses import replace
 import io
 import json
 from pathlib import Path
-from sqlite3 import SQLITE_BUSY, SQLITE_CORRUPT, SQLITE_IOERR, OperationalError
+from sqlite3 import SQLITE_BUSY, SQLITE_CORRUPT, SQLITE_IOERR, OperationalError, connect
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -475,7 +475,7 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
     async def test_safe_boundary_merges_queued_delegations_and_subresult(self):
         a_waiting, release_a, b_waiting, release_b = (asyncio.Event() for _ in range(4))
         roles = demo_roles()
-        roles["research"] = AgentRole("research", (DELEGATE_TOOL_NAME,), "combine delegated work")
+        roles["research"] = AgentRole("research", (DELEGATE_TOOL_NAME,), "combine delegated work", singleton=True)
 
         async def answer(messages, tools):
             last = messages[-1]
@@ -493,7 +493,7 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
                     yield TextDelta("B ready")
                 case "enqueue more":
                     target = self._acceptances()["first"]["agent_id"]
-                    yield ToolReady(_call("second", "A second", agent_id=target))
+                    yield ToolReady(_call("second", "A second", agent="research"))
                     yield ToolReady(_call("third", "A third", agent_id=target))
                 case _:
                     if _result_inputs([last]) and _result_inputs([last])[0]["result"] == "B ready":
@@ -512,7 +512,10 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
             main.submit_messages((MessageDelivery(Message("user", "enqueue more"), "trigger"),))
             await _wait(main.wait_idle())
             call_ids = ("first", "second", "third")
-            a_session = self._session(self._acceptances()[call_ids[0]])
+            acceptances = self._acceptances()
+            self.assertEqual([acceptances[call_id] for call_id in call_ids], [acceptances["first"]] * 3)
+            self.assertEqual(len({self._delegation(call_id).delegation_id for call_id in call_ids}), 3)
+            a_session = self._session(acceptances["first"])
             self.assertEqual([self._delegation(call_id).status for call_id in call_ids],
                              ["consumed", "queued", "queued"])
             a_history = self._messages(a_session)
@@ -761,6 +764,60 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._acceptances(self._session(results["research"])),
                          {"parent": {"error": "unknown_child_agent"}, "sibling": {"error": "unknown_child_agent"}})
         self.assertEqual(self.history._db.execute("SELECT count(*) FROM delegations").fetchone()[0], initial_count + 1)
+
+    async def test_invalid_explicit_delegation_keeps_read_only_errors_while_write_locked(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "history.sqlite3"
+            with closing(History(path)) as history:
+                history._db.execute("PRAGMA busy_timeout = 0")
+                async with running_agent(self.settings, history, _Model(None), self.channel, session_id="main",
+                                         roles=demo_roles(), retry_sqlite_locks=True) as (main, _):
+                    parent, other = main.agent, history.ensure_main_agent("other")
+                    history.start_agent_run(parent.agent_id, "parent-run", can_start=lambda: True)
+                    history.start_agent_run(other.agent_id, "other-run", can_start=lambda: True)
+                    removed, _ = history.accept_delegation(parent.agent_id, "parent-run", "removed",
+                                                           role_id="removed")
+                    outsider, _ = history.accept_delegation(other.agent_id, "other-run", "outside", role_id="general")
+                    cases = (("missing", "not-an-agent", "unknown_child_agent"),
+                             ("outside", outsider.agent_id, "unknown_child_agent"),
+                             ("removed-role", removed.agent_id, "agent_role_unavailable"))
+                    with (closing(connect(path)) as writer, writer,
+                          patch("agent_companion.runtime.sqlite_access._LOCK_RETRIES", 1)):
+                        writer.execute("BEGIN IMMEDIATE")
+                        for call_id, target, error in cases:
+                            with self.subTest(call_id=call_id):
+                                call = _call(call_id, "must not run", agent_id=target)
+                                context = ToolContext("main", "parent-run", call_id, agent_id=parent.agent_id)
+                                self.assertEqual(json.loads(await main._tools.execute(call, context)), {"error": error})
+                self.assertEqual(history._db.execute("SELECT count(*) FROM delegations").fetchone()[0], 2)
+
+    async def test_singleton_conflict_rejects_role_and_every_explicit_id_without_accepting(self):
+        parent = self.history.ensure_main_agent("main")
+        fixture = MessageDelivery(Message("user", "fixture"), "trigger")
+        self.history.append_agent_inputs(parent.agent_id, "fixture-run", (fixture,), start=True)
+        children = [self.history.accept_delegation(parent.agent_id, "fixture-run", call_id, role_id="general")[0]
+                    for call_id in ("old-first", "old-second")]
+        self.history.interrupt_agent_tree(parent.agent_id, reason="fixture")
+        roles = demo_roles()
+        roles["general"] = replace(roles["general"], singleton=True)
+
+        async def answer(messages, tools):
+            if messages[-1].content == "try singleton":
+                yield ToolReady(_call("by-role", "must not run"))
+                for index, child in enumerate(children):
+                    yield ToolReady(_call(f"by-id-{index}", "must not run", agent_id=child.agent_id))
+            else:
+                yield TextDelta("done")
+
+        async with running_agent(self.settings, self.history, _Model(answer), self.channel,
+                                 session_id="main", roles=roles) as (main, tree):
+            main.submit_messages((MessageDelivery(Message("user", "try singleton"), "trigger"),))
+            await _wait(tree.wait_idle())
+
+        self.assertEqual(self._acceptances(), dict.fromkeys(("by-role", "by-id-0", "by-id-1"),
+                                                            {"error": "singleton_agent_conflict"}))
+        self.assertEqual(self.history._db.execute("SELECT count(*) FROM delegations").fetchone()[0], 2)
+        self.assertEqual(self.history._db.execute("SELECT count(*) FROM agents").fetchone()[0], 3)
 
     async def test_empty_or_failed_child_returns_error_without_leaking_earlier_tool_text(self):
         roles = demo_roles()

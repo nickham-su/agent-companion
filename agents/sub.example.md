@@ -2,6 +2,8 @@
 description = "适合审阅方案、检查遗漏和边界条件"
 # 显式共用 [models.llm.chat]；也可改为已配置可用的 "review" 等其他 ID。
 model_id = "chat"
+# 可选，默认 false；在新库中设为 true 后，每个直属父 Agent 只使用该角色的一个实例。
+# singleton = true
 # 只提供 tools 列表中的工具，不按本轮输入来源另行授权。
 # 可用工具：
 # - delegate_to_agent：将任务异步委派给子 Agent。

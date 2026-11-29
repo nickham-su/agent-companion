@@ -11,7 +11,7 @@ from typing import Any
 from ..config import RuntimeSettings
 from ..protocol import AgentReply, Channel, DelegatedInput, Message, MessageDelivery, Model, ToolSpec
 from ..session_scheduler import SessionScheduler, SessionSchedulers
-from ..storage.sqlite import Agent, History
+from ..storage.sqlite import Agent, AgentRoleUnavailable, History, SingletonAgentConflict
 from ..workspace import Workspace
 from .bash import BASH_TOOL_NAME, Bash
 from .compaction import Compactions
@@ -39,6 +39,7 @@ class AgentRole:
     tools: tuple[str, ...] = ()
     description: str = ""
     model_id: str | None = None  # 内置/替身角色可不引用生产档案。
+    singleton: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,8 +87,8 @@ class AgentTree:
         self._send_text_tool = make_send_text_tool(text_binding)
         self._bash = Bash()  # 主、子 Agent 共用关停状态，不共用执行锁。
         self._sqlite = SQLiteAccess(retry_locks=retry_sqlite_locks, stopped=lambda: self._closed)
-        descriptions = {name: role.description for name, role in sorted(self._roles.items()) if name != "main"}
-        self._delegate_tool = self._make_delegate_tool(descriptions)
+        self._role_singletons = {name: role.singleton for name, role in self._roles.items() if name != "main"}
+        self._delegate_tool = self._make_delegate_tool()
         self._status_tool = Tool(ToolSpec(
             GET_AGENT_STATUS_TOOL_NAME,
             "立即查询直属子 Agent 的状态快照：running（有活动运行）、queued（无活动运行但有待处理输入）"
@@ -101,18 +102,20 @@ class AgentTree:
             },
         ), self._get_agent_status, reject_duplicate_keys=True)
 
-    def _make_delegate_tool(self, descriptions: dict[str, str]) -> Tool:
-        role_property: dict[str, Any] = {"type": "string", "description": "创建指定角色"}
-        if descriptions:
-            choices = "；".join(f"{role}：{description}" for role, description in descriptions.items())
-            role_property["enum"] = list(descriptions)
-            availability = f"创建请选择角色：{choices}。"
+    def _make_delegate_tool(self) -> Tool:
+        role_property: dict[str, Any] = {"type": "string", "description": "按角色委派：普通角色新建，单例角色自动复用"}
+        if self._role_singletons:
+            names = sorted(self._role_singletons)
+            choices = "；".join(f"{name}：{self._roles[name].description}"
+                               + ("（单例）" if self._role_singletons[name] else "") for name in names)
+            role_property["enum"] = names
+            availability = f"按 agent 选择角色：{choices}。普通角色每次新建；单例角色在同一直属父 Agent 下首次创建，之后总是复用。"
         else:
             availability = "当前没有可用于创建子 Agent 的角色。"
         return Tool(ToolSpec(
             DELEGATE_TOOL_NAME,
             "将工作异步委派给直属子 Agent。工具立即返回受理状态和 agent_id，回复随后作为内部输入送达。"
-            f"{availability}复用请提供 agent_id。",
+            f"{availability}也可按 agent_id 复用已知的直属子 Agent；agent 和 agent_id 必须且只能提供一个。",
             {
                 "type": "object",
                 "properties": {
@@ -229,7 +232,7 @@ class AgentTree:
             role_id = args["agent"]
             if not isinstance(role_id, str) or not role_id.strip():
                 return '{"error":"invalid_arguments"}'
-            if role_id == "main" or role_id not in self._roles:
+            if role_id not in self._role_singletons:
                 return '{"error":"unknown_agent_role"}'
         else:
             target_id = args["agent_id"]
@@ -239,14 +242,21 @@ class AgentTree:
                 target_id.encode("utf-8")
             except UnicodeEncodeError:
                 return '{"error":"invalid_arguments"}'
+            # 只读预检不争用写锁；受理事务仍重新校验归属、角色与单例约束。
             child = await self._sqlite.write_input(lambda: self._history.agent(target_id))
             if child is None or child.parent_agent_id != context.agent_id:
                 return '{"error":"unknown_child_agent"}'
-            if child.role_id not in self._roles:
+            if child.role_id not in self._role_singletons:
                 return '{"error":"agent_role_unavailable"}'
 
-        accepted = await self._sqlite.write_input(lambda: self._history.accept_delegation(
-            context.agent_id, context.run_id, context.call_id, role_id=role_id, agent_id=target_id))
+        try:
+            accepted = await self._sqlite.write_input(lambda: self._history.accept_delegation(
+                context.agent_id, context.run_id, context.call_id, role_id=role_id, agent_id=target_id,
+                role_singletons=self._role_singletons))
+        except AgentRoleUnavailable:
+            return '{"error":"agent_role_unavailable"}'
+        except SingletonAgentConflict:
+            return '{"error":"singleton_agent_conflict"}'
         if accepted is None:
             return '{"error":"unknown_child_agent"}'
         child, delegation = accepted
