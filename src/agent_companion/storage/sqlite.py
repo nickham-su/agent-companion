@@ -14,11 +14,13 @@ from uuid import uuid4
 
 from ..images import UNAVAILABLE_IMAGE, image_filename
 from ..protocol import (AsyncToolResult, DeliveryStatus, Image, Message, MessageDelivery, Part, PrivateData,
-                        Reasoning, Text, ToolCall, UserSource)
+                         Reasoning, Text, ToolCall, UserSource)
+from ._history_search import (excerpt, excerpts_pattern, history_text, index_body, initialize_tokenizer,
+                              match_expression, query_terms)
 from ._reply_writers import ReplyWriters
 
 
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 _AGENT_ID_ATTEMPTS = 8
 _FEISHU_INBOX = ("feishu-inbox", "feishu-private")
 _FEISHU_INITIAL_RETRY_SECONDS = 10
@@ -35,9 +37,12 @@ _MESSAGE_COLUMNS = (
     "(SELECT json_group_object(call_id, output) FROM tool_results "
     "WHERE assistant_message_id = m.message_id) AS tool_results"
 )
+_HISTORY_TEXT_COLUMNS = "m.message_id, m.created_at, m.kind, m.history_text AS text"
 _UNSETTLED_REPLY = (
     "m.reply_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM reply_outcomes o WHERE o.reply_id = m.reply_id)"
 )
+_READABLE_HISTORY = f"m.history_text <> '' AND NOT ({_UNSETTLED_REPLY})"
+_SEARCHABLE_KINDS = frozenset({"user", "assistant", "async_tool_result"})
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
     message_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -47,6 +52,7 @@ CREATE TABLE IF NOT EXISTS messages (
     parts TEXT NOT NULL,
     source TEXT,
     async_result TEXT,
+    history_text TEXT NOT NULL DEFAULT '',
     reply_id TEXT UNIQUE
 );
 CREATE TABLE IF NOT EXISTS tool_results (
@@ -156,6 +162,14 @@ class HistoryEntry:
     created_at: float
     message: Message
     active_reply: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryText:
+    message_id: int
+    created_at: float
+    kind: str
+    text: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +365,8 @@ class History:
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, _SCHEMA_VERSION):
                 raise DatabaseFormatError("不支持当前 SQLite 数据库格式；请保留原库并配置新的数据库路径。")
+            # 在数据库的正常启动阶段预热词典，不在写事务内解析字典。
+            initialize_tokenizer()
             self._db.execute("PRAGMA foreign_keys = ON")
             with self._db:
                 # 串行化首次初始化。检查格式后才可写入 schema，并且版本标记与建表一起提交。
@@ -538,12 +554,13 @@ class History:
             if message.kind != "assistant" and any(isinstance(part, (Reasoning, ToolCall)) or
                     isinstance(part, Text) and part.private is not None for part in message.parts):
                 raise ValueError("only assistant messages may carry calls or private data")
+            body = "" if staged else history_text(message)
             cursor = self._db.execute(
-                "INSERT INTO messages (session_id, created_at, kind, parts, source, async_result, reply_id)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO messages (session_id, created_at, kind, parts, source, async_result, history_text, reply_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (session_id, created_at, message.kind, _encode_parts(message.parts),
                  _dump(asdict(message.source)) if message.source is not None else None,
-                 _dump(asdict(message.async_result)) if message.async_result is not None else None, reply_id),
+                 _dump(asdict(message.async_result)) if message.async_result is not None else None, body, reply_id),
             )
             message_id = cursor.lastrowid
             for call in message.tool_calls:
@@ -552,27 +569,15 @@ class History:
                         continue
                     raise ValueError("settled tool calls require a result")
                 self._insert_tool_result(message_id, call.id, call.result)
-            self._index_message(message_id, message)
+            self._index_message(message_id, message.kind, body)
             ids.append(message_id)
         return ids
 
     def _insert_tool_result(self, assistant_message_id: int, call_id: str, output: str) -> None:
         self._db.execute("INSERT INTO tool_results VALUES (?, ?, ?)", (assistant_message_id, call_id, output))
 
-    def _reindex_message(self, message_id: int, message: Message) -> None:
-        self._db.execute("DELETE FROM message_search WHERE rowid = ?", (message_id,))
-        self._index_message(message_id, message)
-
-    def _index_message(self, message_id: int, message: Message) -> None:
-        if message.async_result is not None:
-            searchable = json.dumps(asdict(message.async_result), ensure_ascii=False).encode(
-                "utf-8", "backslashreplace").decode("utf-8")
-        else:
-            content = message.content
-            text = content if isinstance(content, str) else "\n".join(
-                part.text for part in content if isinstance(part, Text))
-            searchable = "\n".join(filter(None, (text, *(call.result for call in message.tool_calls))))
-        if searchable:
+    def _index_message(self, message_id: int, kind: str, body: str) -> None:
+        if kind in _SEARCHABLE_KINDS and (searchable := index_body(body)):
             self._db.execute("INSERT INTO message_search (rowid, body) VALUES (?, ?)", (message_id, searchable))
 
     @contextmanager
@@ -840,9 +845,6 @@ class History:
             if existing is None or not any(call.id == call_id for call in existing.message.tool_calls):
                 raise ValueError("result has no staged tool call")
             self._insert_tool_result(existing.message_id, call_id, output)
-            parts = tuple(replace(part, result=output) if isinstance(part, ToolCall) and part.id == call_id else part
-                          for part in existing.message.parts)
-            self._reindex_message(existing.message_id, Message("assistant", parts))
 
     def finalize_reply(self, outcome: ReplyOutcome, messages: Sequence[Message], *,
                        model_origin: bytes | None = None) -> list[int]:
@@ -874,9 +876,11 @@ class History:
                     replace(part, result=stored[part.id]) if isinstance(part, ToolCall) else part
                     for part in message.parts))
                 ids = [existing.message_id]
-                self._db.execute("UPDATE messages SET parts = ? WHERE message_id = ?",
-                                 (_encode_parts(message.parts), existing.message_id))
-                self._reindex_message(existing.message_id, message)
+                body = history_text(message)
+                self._db.execute("UPDATE messages SET parts = ?, history_text = ? WHERE message_id = ?",
+                                 (_encode_parts(message.parts), body, existing.message_id))
+                # 暂存行从未入索引；正文与结算仍在同一次提交发布。
+                self._index_message(existing.message_id, message.kind, body)
             self._db.execute("INSERT INTO reply_outcomes"
                              " (reply_id, session_id, run_id, model_status, delivery_status,"
                              " assistant_message_id, model_error, input_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
@@ -1072,12 +1076,30 @@ class History:
                limit: int = 50) -> list[HistoryEntry]:
         if limit < 1:
             raise ValueError("limit must be positive")
-        terms = (keyword or "").split()
+        terms = query_terms(keyword) if keyword else ()
+        if keyword and keyword.strip() and not terms:
+            return []
+        # 内部旧调用的空关键词仍按最近消息列举，工具不开放该路径。
+        return [_decode(row) for row in self._search_rows(
+            _MESSAGE_COLUMNS, session_id, terms, since, until, limit)]
+
+    def search_excerpts(self, session_id: str, *, keyword: str, since: float | None, until: float | None,
+                        limit: int, excerpt_chars: int) -> list[HistoryText]:
+        terms = query_terms(keyword)
+        if not terms:
+            return []
+        pattern = excerpts_pattern(terms)
+        with self._without_busy_wait():
+            rows = self._search_rows(_HISTORY_TEXT_COLUMNS, session_id, terms, since, until, limit)
+        return [replace(HistoryText(**row), text=excerpt(row["text"], pattern, excerpt_chars)) for row in rows]
+
+    def _search_rows(self, columns: str, session_id: str, terms: tuple[str, ...], since: float | None,
+                     until: float | None, limit: int) -> list[sqlite3.Row]:
         join = " JOIN message_search ON message_search.rowid = m.message_id" if terms else ""
         clauses, args = ["m.session_id = ?"], [session_id]
         if terms:
-            clauses.append("message_search MATCH ?")
-            args.append(" AND ".join('"' + word.replace('"', '""') + '"' for word in terms))
+            clauses.extend(("message_search MATCH ?", _READABLE_HISTORY))
+            args.append(match_expression(terms))
         if since is not None:
             clauses.append("m.created_at >= ?")
             args.append(since)
@@ -1085,5 +1107,27 @@ class History:
             clauses.append("m.created_at < ?")
             args.append(until)
         args.append(limit)
-        sql = f"SELECT {_MESSAGE_COLUMNS} FROM messages AS m" + join + " WHERE " + " AND ".join(clauses)
-        return [_decode(row) for row in self._db.execute(sql + " ORDER BY m.message_id DESC LIMIT ?", args)]
+        order = "message_search.rank, m.message_id DESC" if terms else "m.message_id DESC"
+        sql = f"SELECT {columns} FROM messages AS m{join} WHERE {' AND '.join(clauses)} ORDER BY {order} LIMIT ?"
+        return self._db.execute(sql, args).fetchall()
+
+    def read_window(self, session_id: str, message_id: int, *, before: int, after: int) -> list[HistoryText]:
+        """只取可显示正文。锚点不可见时不返回任何相邻行。"""
+        sql = f"""
+        WITH anchor AS (
+            SELECT {_HISTORY_TEXT_COLUMNS} FROM messages m
+            WHERE m.session_id = ? AND m.message_id = ? AND {_READABLE_HISTORY}
+        ), previous AS (
+            SELECT {_HISTORY_TEXT_COLUMNS} FROM messages m
+            WHERE m.session_id = ? AND m.message_id < (SELECT message_id FROM anchor) AND {_READABLE_HISTORY}
+            ORDER BY m.message_id DESC LIMIT ?
+        ), following AS (
+            SELECT {_HISTORY_TEXT_COLUMNS} FROM messages m
+            WHERE m.session_id = ? AND m.message_id > (SELECT message_id FROM anchor) AND {_READABLE_HISTORY}
+            ORDER BY m.message_id LIMIT ?
+        )
+        SELECT * FROM anchor UNION ALL SELECT * FROM previous UNION ALL SELECT * FROM following ORDER BY message_id
+        """
+        with self._without_busy_wait():
+            rows = self._db.execute(sql, (session_id, message_id, session_id, before, session_id, after)).fetchall()
+        return [HistoryText(**row) for row in rows]

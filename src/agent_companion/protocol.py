@@ -68,8 +68,12 @@ class UserSource:
 
 @dataclass(frozen=True, slots=True)
 class AsyncToolResult:
+    """异步生产方用 text 提供供历史搜索与读取的可读正文；payload 用于模型回放。"""
+
     kind: str
     payload: dict[str, Any] = field(repr=False)
+    # 非正文的 ID、状态字段或其他内部结构不要复制到这里。
+    text: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -169,9 +173,11 @@ class AgentReply:
         payload = {"agent_id": self.agent_id}
         if self.error is not None:
             payload.update(status="failed", error=self.error)
+            text = "子 Agent 执行失败。"
         else:
             payload.update(status="completed", result=self.result)
-        return Message("async_tool_result", async_result=AsyncToolResult("agent_reply", payload))
+            text = self.result or ""
+        return Message("async_tool_result", async_result=AsyncToolResult("agent_reply", payload, text=text))
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,7 +204,8 @@ class TimerFired:
         }
         if self.message is not None:
             payload["message"] = self.message
-        return Message("async_tool_result", async_result=AsyncToolResult("timer_fired", payload))
+        text = f"{description}\n{self.message}" if self.message else description
+        return Message("async_tool_result", async_result=AsyncToolResult("timer_fired", payload, text=text))
 
 
 def validate_deliveries(deliveries: Sequence[MessageDelivery]) -> None:

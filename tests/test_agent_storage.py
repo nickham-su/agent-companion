@@ -95,9 +95,9 @@ class AgentStorageTests(unittest.TestCase):
             self.assertIsNone(history.agent(f"a-{available_id}"))
             self.assertEqual(history._db.execute("SELECT count(*) FROM delegations").fetchone()[0], 1)
 
-    def test_new_database_uses_v5_without_reply_tracking_or_normalized_inbox(self) -> None:
+    def test_new_database_uses_v6_without_reply_tracking_or_normalized_inbox(self) -> None:
         with closing(History(":memory:")) as history:
-            self.assertEqual(history._db.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(history._db.execute("PRAGMA user_version").fetchone()[0], 6)
             self.assertEqual([row["name"] for row in history._db.execute("PRAGMA table_info(agent_runs)")],
                              ["run_id", "agent_id", "status", "started_at", "finished_at", "result", "error"])
             objects = {row["name"] for row in history._db.execute("SELECT name FROM sqlite_master")}
@@ -106,7 +106,7 @@ class AgentStorageTests(unittest.TestCase):
                              "feishu_private_account"} <= objects)
 
     def test_old_database_is_not_changed(self) -> None:
-        for version in (1, 2, 4):
+        for version in (1, 2, 4, 5):
             with self.subTest(version=version), TemporaryDirectory(dir=Path.cwd()) as directory:
                 path = Path(directory) / "old.db"
                 with closing(sqlite3.connect(path)) as db:

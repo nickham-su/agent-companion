@@ -16,6 +16,7 @@ from ..workspace import Workspace
 from .bash import BASH_TOOL_NAME, Bash
 from .compaction import Compactions
 from .engine import Runtime
+from .history_tools import READ_HISTORY, SEARCH_HISTORY, make_history_tools
 from .send_text import SEND_TEXT_TOOL_NAME, TextSendBinding, make_send_text_tool
 from .silent_end import SILENT_END_TOOL, SILENT_END_TOOL_NAME
 from .sqlite_access import SQLiteAccess
@@ -29,6 +30,7 @@ DELEGATE_TOOL_NAME = "delegate_to_agent"
 GET_AGENT_STATUS_TOOL_NAME = "get_agent_status"
 AGENT_TOOL_NAMES = frozenset({
     SEND_TEXT_TOOL_NAME, SILENT_END_TOOL_NAME, GET_AGENT_STATUS_TOOL_NAME,
+    SEARCH_HISTORY, READ_HISTORY,
     DELEGATE_TOOL_NAME, SET_TIMER_TOOL_NAME, CANCEL_TIMER_TOOL_NAME, BASH_TOOL_NAME, VIEW_IMAGE_TOOL.spec.name,
 })
 
@@ -87,6 +89,7 @@ class AgentTree:
         self._send_text_tool = make_send_text_tool(text_binding)
         self._bash = Bash()  # 主、子 Agent 共用关停状态，不共用执行锁。
         self._sqlite = SQLiteAccess(retry_locks=retry_sqlite_locks, stopped=lambda: self._closed)
+        self._history_tools = make_history_tools(history, self._sqlite)
         self._role_singletons = {name: role.singleton for name, role in self._roles.items() if name != "main"}
         self._delegate_tool = self._make_delegate_tool()
         self._status_tool = Tool(ToolSpec(
@@ -145,6 +148,7 @@ class AgentTree:
                          GET_AGENT_STATUS_TOOL_NAME: self._status_tool,
                          VIEW_IMAGE_TOOL.spec.name: VIEW_IMAGE_TOOL, SEND_TEXT_TOOL_NAME: self._send_text_tool,
                          SILENT_END_TOOL_NAME: SILENT_END_TOOL}
+            available.update((tool.spec.name, tool) for tool in self._history_tools)
             if SET_TIMER_TOOL_NAME in role.tools or CANCEL_TIMER_TOOL_NAME in role.tools:
                 timers = Timers(agent.session_id, scheduler.submit_internal)
                 available.update((tool.spec.name, tool) for tool in timers.tools)
