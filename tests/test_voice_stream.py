@@ -273,7 +273,7 @@ class StreamingVoiceTest(unittest.IsolatedAsyncioTestCase):
                         if reason == "capture gap":
                             frames.push(True, gap=True)
                         else:
-                            frames.push(True, 65)
+                            frames.push(True, 5 * INPUT_RATE * SAMPLE_BYTES // INPUT_BYTES)
                     self.assertIn(reason, logged.output[0])
                     self.assertEqual(voice._pending, 1)
                     self.assertIs(voice._stream_in_flight, first_turn)
@@ -309,9 +309,13 @@ class StreamingVoiceTest(unittest.IsolatedAsyncioTestCase):
         async with _channel(slow) as (voice, frames, live, file, events):
             frames.push(True, 3)
             await _until(blocked.is_set)
+            # 开口的三帧已作为一块送出；再填入不超过 5 秒的完整帧。
+            self.assertEqual(len(live.calls[0][0]), 3 * INPUT_BYTES)
+            frames.push(True, 5 * INPUT_RATE * SAMPLE_BYTES // INPUT_BYTES)
+            self.assertFalse(voice._stream_in_flight.aborted.done())
             with self.assertLogs("agent_companion.speech.voice", "WARNING") as captured:
-                # 不等待网络；超过单轮待发的 2 秒后丢弃本轮。
-                frames.push(True, 65)
+                # 不等待网络；再来一帧就超过 5 秒，因此丢弃本轮。
+                frames.push(True)
             self.assertIn("buffer full", captured.output[0])
             self.assertEqual(voice._pending, 1)  # 在途槽仍归 worker，由它清理。
             self.assertFalse(cancelled.is_set())

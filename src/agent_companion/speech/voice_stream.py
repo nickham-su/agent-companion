@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from .vad import INPUT_RATE, SAMPLE_BYTES
 
-_MAX_BUFFER_BYTES = 2 * INPUT_RATE * SAMPLE_BYTES  # 单轮最多 2 秒尚未送达的 PCM
+_MAX_BUFFER_BYTES = 5 * INPUT_RATE * SAMPLE_BYTES  # 单轮最多 5 秒尚未送达的 PCM
 
 
 class StreamingTurn:

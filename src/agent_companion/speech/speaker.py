@@ -23,10 +23,10 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 CAMPP_MODEL = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 _CAMPP_SHA256 = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
-_MATCH_FRAMES = silence_frames(1)
-_MATCH_SPAN = silence_frames(1.4)
+_MATCH_FRAMES = silence_frames(0.8)
+_MATCH_SPAN = 2 * INPUT_RATE // INPUT_FRAMES  # 只取落在最近 2 秒内的完整帧。
 _MATCH_STRIDE = silence_frames(0.25)
-# 保持回放（含前导和等待推理时新增的帧）短于流式 ASR 的 2 秒发送缓冲。
+# 含前导和推理期间新增帧的补送音频仍短于流式 ASR 的 5 秒发送缓冲。
 _MATCH_LAG = 9  # 288 ms
 _MIN_TURN = silence_frames(2)
 _MAX_TURN = 4 * INPUT_RATE // INPUT_FRAMES
@@ -378,8 +378,8 @@ class OpeningGate:
         self._hot: deque[int] = deque(maxlen=_MATCH_FRAMES)
         self._position = self._quiet = 0
         self._window: _Window | None = None
-        self._rejected_at = 0
-        self._long = False
+        self._rejected_at = self._last_attempt = 0
+        self._long = self._reported_sparse = False
 
     def _audio(self, start: int) -> tuple[AudioFrame, ...]:
         return tuple((hot, pcm) for index, hot, pcm in self._frames if index >= start)
@@ -425,11 +425,8 @@ class OpeningGate:
                     return self._audio(window.first)
                 if accepted is False:
                     self._rejected_at = window.last
-                else:
-                    # 只让明确拒绝推进边界；结果到达时可以已静音，判断的是边界后的人声。
-                    buffered = self._uncertain(window.first)
-                    if buffered:
-                        return buffered
+                elif not self._rejected_at:
+                    return self._audio(window.first)
             else:
                 return None
 
@@ -438,21 +435,28 @@ class OpeningGate:
                 return ()
             _log_comparison("matching", self._call.threshold, "accept", "short_turn")
             return self._audio(1)
-        if not hot or len(self._hot) < _MATCH_FRAMES or here - self._rejected_at < _MATCH_STRIDE:
+        if not hot or len(self._hot) < _MATCH_FRAMES or here - self._last_attempt < _MATCH_STRIDE:
             return None
         self._long = True
         first = self._hot[0]
         if here - first >= _MATCH_SPAN:
             # 有效帧过于稀疏，无法在近期确认说话人。
+            if self._rejected_at:
+                if not self._reported_sparse:
+                    _log_comparison("matching", self._call.threshold, "uncertain", "sparse_after_reject")
+                    self._reported_sparse = True
+                return None  # 已明确拒绝，只等新的有效比对，不能用兜底重新开口。
             _log_comparison("matching", self._call.threshold, "accept", "sparse_speech")
-            return self._audio(max(here - _MATCH_SPAN, self._rejected_at + 1))
+            return self._audio(here - _MATCH_SPAN)
         # 首次判定保留 64ms 前导；滚动判定只交接命中窗口与推理期间的新帧。
+        self._reported_sparse = False
+        self._last_attempt = here
         start = first if self._rejected_at else max(1, first - 2)
         audio = self._audio(first)
         job = self._call.compare(b"".join(frame for voiced, frame in audio if voiced), self._template)
         if job is None:
-            buffered = self._uncertain(start)
-            _log_comparison("matching", self._call.threshold, "accept" if buffered else "uncertain", "inference_busy")
-            return buffered
+            _log_comparison("matching", self._call.threshold, "uncertain" if self._rejected_at else "accept",
+                            "inference_busy")
+            return None if self._rejected_at else self._audio(start)
         self._window = _Window(start, here, job)
         return None

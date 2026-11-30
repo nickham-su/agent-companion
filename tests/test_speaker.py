@@ -116,7 +116,7 @@ class SpeakerSettingsTest(unittest.TestCase):
         path = Path(os.environ["AGENT_COMPANION_CAMPP_SMOKE_MODEL"])
         model = CampPlus(path)
         pcm = b"".join(pack("<h", int(4000 * sin(2 * pi * 177 * i / 16_000))) for i in range(4 * 16_000))
-        for frames in (32, 63, 125):
+        for frames in (25, 63, 125):
             with self.subTest(frames=frames):
                 embedding = model(pcm[:frames * INPUT_FRAMES * 2])
                 self.assertIsNotNone(embedding)
@@ -560,7 +560,10 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(route.call_started(stop, voice, check_window=lambda: True,
                                                        idle_timeout=5, copy_confirmed=False, started_at=datetime.now()))
                     with patch.object(voice._output, "interrupt", wraps=voice._output.interrupt) as interrupt:
-                        _feed(voice, _BYSTANDER, 32)
+                        _feed(voice, _BYSTANDER, 24)
+                        self.assertIsNone(self.service._job)
+                        _feed(voice, _BYSTANDER)
+                        self.assertIsNotNone(self.service._job)  # 0.8 秒一凑够即启动，不等满 2 秒。
                         self.assertFalse(input_events)
                         self.assertFalse(file.files or (stream and stream.calls))
                         self.assertFalse(profile.effective)
@@ -625,7 +628,75 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(_PEER.key, log)
         self.assertNotIn(_ACCOUNT, log)
 
-    async def test_rolling_uncertain_result_on_silence_keeps_only_unrejected_speech(self):
+    async def test_near_two_second_opening_reaches_streaming_asr_without_dropping_first_audio(self):
+        profile = self.service.authorize(_PEER, True)
+        profile.template = (1.0, 0.0)
+        stream, asr = _StreamASR(), _ASR()
+        voice = VoiceChannel(asr, _TTS(), _Vad(), replace(_SETTINGS, silence_seconds=1.0),
+                             streaming=stream, asr_timeout=1, max_audio_seconds=120)
+        voice.bind_speaker(self.service.call(_PEER, lambda: None))
+        events = []
+        async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
+            # 在 62 帧（1.984 秒）内才凑满 25 帧人声，期间仍没有开始转写。
+            opening = ((_OWNER, 8), (_QUIET, 19), (_OWNER, 8), (_QUIET, 18), (_OWNER, 9))
+            for pcm, count in opening:
+                _feed(voice, pcm, count)
+            self.assertIsNotNone(self.service._job)
+            self.assertFalse(events)
+            self.assertFalse(stream.calls)
+            _feed(voice, _OWNER, 8)  # 推理期间继续收音，补送的总长度会超过旧的 2 秒缓冲。
+            await _settle(self.service)
+            _feed(voice, _OWNER)
+            self.assertEqual(voice._stream_turn.recorded_bytes, 71 * len(_OWNER))
+            _feed(voice, _QUIET, voice._end_frames)
+            await _until(lambda: any(text for text, _ in events))
+        expected = b"".join(pcm * count for pcm, count in opening) + _OWNER * 9
+        self.assertTrue(b"".join(stream.calls[0]).startswith(expected))
+        self.assertFalse(asr.files)
+
+    async def test_sparse_speech_waits_for_match_if_candidate_was_rejected(self):
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                profile = self.service.authorize(_PEER, True)
+                profile.template = (1.0, 0.0)
+                asr = _ASR()
+                settings = replace(_SETTINGS, silence_seconds=2.2)
+                voice = VoiceChannel(asr, _TTS(), _Vad(), settings, asr_timeout=1, max_audio_seconds=120)
+                voice.bind_speaker(self.service.call(_PEER, lambda: None))
+                events = []
+                async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
+                    if rejected:
+                        _feed(voice, _BYSTANDER, 25)
+                        await _settle(self.service)
+                        _feed(voice, _QUIET, 62)
+                    else:
+                        _feed(voice, _BYSTANDER, 24)
+                        _feed(voice, _QUIET, 38)
+                    with self.assertLogs("agent_companion.speech.speaker", "DEBUG") as diagnostic:
+                        _feed(voice, _BYSTANDER)
+                    self.assertIsNone(self.service._job)
+                    if rejected:
+                        self.assertIn("decision=uncertain reason=sparse_after_reject", diagnostic.output[0])
+                        self.assertFalse(events)
+                        self.assertFalse(asr.files)
+                        _feed(voice, _OWNER, 23)
+                        self.assertIsNone(self.service._job)
+                        _feed(voice, _OWNER)
+                        self.assertIsNotNone(self.service._job)
+                        await _settle(self.service)
+                        _feed(voice, _OWNER)
+                    else:
+                        self.assertIn("decision=accept reason=sparse_speech", diagnostic.output[0])
+                    self.assertEqual(events, [(None, True)])
+                    _feed(voice, _QUIET, voice._end_frames)
+                    await _until(lambda: bool(asr.files))
+                    if rejected:
+                        with wave.open(BytesIO(asr.files[0].data), "rb") as wav:
+                            audio = wav.readframes(wav.getnframes())
+                        self.assertTrue(audio.startswith(_BYSTANDER + _OWNER * 25))
+                        self.assertNotIn(_BYSTANDER * 25, audio)
+
+    async def test_rolling_uncertain_result_on_silence_does_not_reopen_rejected_turn(self):
         for new_speech in (False, True):
             with self.subTest(new_speech=new_speech):
                 answers = iter(((0.0, 1.0), None))
@@ -638,21 +709,19 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 voice.bind_speaker(self.service.call(_PEER, lambda: None))
                 events = []
                 async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
-                    _feed(voice, _BYSTANDER, 32)
+                    _feed(voice, _BYSTANDER, 25)
                     await _settle(self.service)
+                    _feed(voice, _BYSTANDER)
                     if new_speech:
-                        _feed(voice, _OWNER, 8)  # 越过上次明确拒绝边界，触发第二次比对
+                        _feed(voice, _OWNER, 7)
+                        self.assertIsNotNone(self.service._job)
                         await _settle(self.service)
+                        with self.assertLogs("agent_companion.speech.speaker", "DEBUG") as diagnostic:
+                            _feed(voice, _QUIET)
+                        self.assertIn("decision=uncertain reason=score_unavailable", diagnostic.output[0])
                     _feed(voice, _QUIET, voice._end_frames)
-                    if new_speech:
-                        await _until(lambda: bool(asr.files))
-                        with wave.open(BytesIO(asr.files[0].data), "rb") as wav:
-                            pcm = wav.readframes(wav.getnframes())
-                        self.assertTrue(pcm.startswith(_OWNER * 8))
-                        self.assertNotIn(_BYSTANDER, pcm)
-                    else:
-                        self.assertFalse(events)
-                        self.assertFalse(asr.files)
+                    self.assertFalse(events)
+                    self.assertFalse(asr.files)
 
     async def test_activation_checks_window_and_reentrant_revision_before_publish(self):
         for invalidate in ("window_gone", "revision_changed"):
