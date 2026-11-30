@@ -29,12 +29,12 @@ _MATCH_STRIDE = silence_frames(0.25)
 # 保持回放（含前导和等待推理时新增的帧）短于流式 ASR 的 2 秒发送缓冲。
 _MATCH_LAG = 9  # 288 ms
 _MIN_TURN = silence_frames(2)
-_ENROLLMENT_TAIL = silence_frames(0.32)
 _MAX_TURN = 4 * INPUT_RATE // INPUT_FRAMES
 _MIN_TOTAL_SECONDS = 10
 _MIN_TOTAL = silence_frames(_MIN_TOTAL_SECONDS)
 _MIN_TURNS = 3
-_MAX_TURNS = 8  # 矛盾样本随窗口自然淘汰。
+_MAX_TURNS = 8
+_ENROLLMENT_REJECT_LIMIT = 2
 
 Embedding = tuple[float, ...]
 AudioFrame = tuple[bool, bytes]
@@ -60,10 +60,10 @@ def _log_comparison(stage: str, threshold: float, decision: str, reason: str, sc
                    stage, "-" if score is None else f"{score:.4f}", threshold, decision, reason)
 
 
-def _coherent(left: Embedding, right: Embedding, threshold: float, *, stage: str) -> bool:
+def _matches_enrollment_sample(left: Embedding, right: Embedding, threshold: float) -> bool:
     score = _similarity(left, right) if len(left) == len(right) else None
     accepted = score is not None and score >= threshold
-    _log_comparison(stage, threshold, "accept" if accepted else "reject",
+    _log_comparison("enrollment_across_turns", threshold, "accept" if accepted else "reject",
                     "compared" if score is not None else "dimension_mismatch", score)
     return accepted
 
@@ -126,7 +126,7 @@ class CampPlus:
 
 @dataclass(frozen=True, slots=True)
 class _Sample:
-    embedding: Embedding | None = field(repr=False)  # None 表示同轮内不一致，不计时长。
+    embedding: Embedding = field(repr=False)
     frames: int
 
 
@@ -139,46 +139,47 @@ class SpeakerProfile:
     effective: bool = False
     template: Embedding | None = field(default=None, repr=False)
     _samples: deque[_Sample] = field(default_factory=lambda: deque(maxlen=_MAX_TURNS), repr=False)
+    _consecutive_rejections: int = field(default=0, init=False)
 
     def change_authorization(self, enabled: bool) -> None:
         if self.authorization is not enabled:
             self.authorization = enabled
             self.revision += 1
             self.effective = False
+            self._consecutive_rejections = 0
 
     def clear(self) -> None:
         self.revision += 1
         self.template = None
         self.effective = False
         self._samples.clear()
+        self._consecutive_rejections = 0
 
     def log_enrollment(self, outcome: str, frames: int) -> None:
         if _LOG.isEnabledFor(logging.INFO):
-            samples = [s for s in self._samples if s.embedding is not None]
             _LOG.info("speaker enrollment; outcome=%s turn_seconds=%.2f collected_turns=%d/%d "
-                      "collected_seconds=%.2f/%d template_ready=%s", outcome, frames * INPUT_FRAMES / INPUT_RATE,
-                      len(samples), _MIN_TURNS, sum(s.frames for s in samples) * INPUT_FRAMES / INPUT_RATE,
-                      _MIN_TOTAL_SECONDS, self.template is not None)
+                      "collected_seconds=%.2f/%d template_ready=%s consecutive_rejections=%d/%d",
+                      outcome, frames * INPUT_FRAMES / INPUT_RATE, len(self._samples), _MIN_TURNS,
+                      sum(s.frames for s in self._samples) * INPUT_FRAMES / INPUT_RATE,
+                      _MIN_TOTAL_SECONDS, self.template is not None,
+                      self._consecutive_rejections, _ENROLLMENT_REJECT_LIMIT)
 
     def add(self, sample: _Sample) -> None:
-        self._samples.append(sample)
-        if sample.embedding is None:
-            self.log_enrollment("mixed_within_turn", sample.frames)
+        if not all(_matches_enrollment_sample(sample.embedding, old.embedding, self._threshold)
+                   for old in self._samples):
+            self._consecutive_rejections += 1
+            self.log_enrollment("inconsistent_across_turns", sample.frames)
+            if self._consecutive_rejections >= _ENROLLMENT_REJECT_LIMIT:
+                self._samples.clear()
+                self._consecutive_rejections = 0
+                self.log_enrollment("pool_reset", sample.frames)
             return
-        embeddings = [s.embedding for s in self._samples if s.embedding is not None]
-        total_frames = sum(s.frames for s in self._samples if s.embedding is not None)
-        if len(embeddings) < _MIN_TURNS or total_frames < _MIN_TOTAL:
+        self._consecutive_rejections = 0
+        self._samples.append(sample)
+        if len(self._samples) < _MIN_TURNS or sum(s.frames for s in self._samples) < _MIN_TOTAL:
             self.log_enrollment("collected", sample.frames)
             return
-        # 不按时长多数投票；看到矛盾的采样，需等近期连续同簇话轮重新达标。
-        if len(embeddings) != len(self._samples):
-            self.log_enrollment("mixed_in_recent_turns", sample.frames)
-            return
-        if not all(_coherent(left, right, self._threshold, stage="enrollment_across_turns")
-                   for i, left in enumerate(embeddings) for right in embeddings[:i]):
-            self.log_enrollment("inconsistent_across_turns", sample.frames)
-            return
-        self.template = _normalize(tuple(map(sum, zip(*embeddings))))
+        self.template = _normalize(tuple(map(sum, zip(*(s.embedding for s in self._samples)))))
         self.log_enrollment("template_ready" if self.template is not None else "template_unavailable", sample.frames)
         self._samples.clear()
 
@@ -252,109 +253,55 @@ class SpeakerProfiles:
 
 
 class EnrollmentTurn:
-    """对整轮有效人声持续抽取定长向量，不保存整轮音频或向量列表。"""
+    """暂存最多四秒有效人声；话轮结束后只提取一次向量。"""
 
     def __init__(self, call: CallSpeaker, revision: int) -> None:
         self._call, self.revision = call, revision
         self._frames: list[bytes] = []
-        self._tail: tuple[bytes, ...] = ()
-        self._total = 0
-        self._job: asyncio.Task[Embedding | None] | None = None
-        self._anchor: Embedding | None = None
-        self._previous: Embedding | None = None
-        self._sum: Embedding | None = None
-        self._ended = self._discarded = self._mixed = False
+        self._finished = False
 
-    def discard(self, *, reason: str | None = None) -> None:
-        if reason is not None and not self._discarded:
-            self._call.profile.log_enrollment(reason, self._total)
-        self._discarded = True
+    def discard(self, *, reason: str) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._call.profile.log_enrollment(reason, len(self._frames))
         self._frames.clear()
-        self._tail = ()
-        self._anchor = self._previous = self._sum = None
-        self._job = None  # 不取消 native 推理；迟到结果失去写入资格。
 
     def _valid(self) -> bool:
-        return not self._discarded and self._call.valid(self.revision) and self._call.profile.template is None
+        return self._call.valid(self.revision) and self._call.profile.template is None
 
     def append(self, pcm: bytes) -> None:
-        if self._ended or self._mixed or not self._valid():
-            return
-        self._total = min(self._total + 1, _MAX_TURN)
-        self._frames.append(pcm)
-        if len(self._frames) == _MATCH_FRAMES:
-            frames = tuple(self._frames)
-            self._frames.clear()
-            self._tail = frames[-(_ENROLLMENT_TAIL - 1):]
-            self._submit(frames)
-
-    def _submit(self, frames: tuple[bytes, ...]) -> None:
-        # 每轮最多一个在途片段；下一段已满时还在推理，整轮不计而不是跳过中间。
-        if self._job is not None and self._job.done():
-            self._complete(self._job)
-        if not self._valid() or self._mixed:
-            return
-        job = self._call.extract(frames) if self._job is None else None
-        if job is None:
-            self.discard(reason="inference_busy")
-            return
-        self._job = job
-        job.add_done_callback(self._complete)
-
-    def _complete(self, job: asyncio.Task[Embedding | None]) -> None:
-        if self._job is not job:
-            return
-        self._job = None
-        vector = job.result() if not job.cancelled() else None
-        if not self._valid():
-            self.discard(reason="invalidated")
-            return
-        if vector is None:
-            self.discard(reason="embedding_unavailable")
-            return
-        if self._anchor is None:
-            self._anchor = self._previous = self._sum = vector
-        else:
-            assert self._previous is not None and self._sum is not None
-            # 固定首段锚点防止渐变漂移，再与相邻段核对边界。
-            threshold = self._call.threshold
-            if (not _coherent(self._anchor, vector, threshold, stage="enrollment_anchor")
-                    or not _coherent(self._previous, vector, threshold, stage="enrollment_adjacent")):
-                self._mixed = True
-                self._frames.clear()
-                self._tail = ()
-            else:
-                self._previous = vector
-                self._sum = tuple(a + b for a, b in zip(self._sum, vector, strict=True))
-        if self._ended:
-            self._settle()
+        if not self._finished and len(self._frames) < _MAX_TURN and self._valid():
+            self._frames.append(pcm)
 
     def finish(self) -> None:
-        self._ended = True
+        if self._finished:
+            return
         if not self._valid():
             self.discard(reason="invalidated")
-        elif self._total < _MIN_TURN:
-            self.discard(reason="too_short")
-        elif self._job is None:
-            self._settle()
-
-    def _settle(self) -> None:
-        if self._frames:
-            # 短尾优先单独检测；不足最短窗时仅取紧邻前段的最少几帧补齐。
-            missing = _ENROLLMENT_TAIL - len(self._frames)
-            frames = (*(self._tail[-missing:] if missing > 0 else ()), *self._frames)
-            self._frames.clear()
-            self._tail = ()
-            self._submit(frames)
             return
-        profile = self._call.profile
-        if self._mixed:
-            profile.add(_Sample(None, self._total))
-        elif self._sum is not None and (embedding := _normalize(self._sum)) is not None:
-            profile.add(_Sample(embedding, self._total))
+        count = len(self._frames)
+        if count < _MIN_TURN:
+            self.discard(reason="too_short")
+            return
+        self._finished = True
+        job = self._call.extract(tuple(self._frames))
+        self._frames.clear()
+        if job is None:
+            self._call.profile.log_enrollment("inference_busy", count)
         else:
-            self.discard(reason="embedding_unavailable")
-        self.discard()
+            job.add_done_callback(lambda done: self._complete(done, count))
+
+    def _complete(self, job: asyncio.Task[Embedding | None], count: int) -> None:
+        profile = self._call.profile
+        if not self._valid():
+            profile.log_enrollment("invalidated", count)
+            return
+        vector = job.result() if not job.cancelled() else None
+        if vector is None:
+            profile.log_enrollment("embedding_unavailable", count)
+        else:
+            profile.add(_Sample(vector, count))
 
 
 class CallSpeaker:
