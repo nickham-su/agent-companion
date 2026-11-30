@@ -128,8 +128,8 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         self.db.bind_feishu_private(_ACCOUNT, started_ms=0)
         self.service = self.service_with(_embed)
 
-    def service_with(self, embed):
-        return SpeakerProfiles(self.db, _ACCOUNT, threshold=0.5, embed=embed)
+    def service_with(self, embed, *, threshold=0.5):
+        return SpeakerProfiles(self.db, _ACCOUNT, threshold=threshold, embed=embed)
 
     def speaker_tools(self, agent):
         return Tools(make_speaker_tools(self.service, _PEER, session_id=agent.session_id, agent_id=agent.agent_id,
@@ -156,10 +156,10 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         self.service.authorize(_PEER, True)
         await self.sample(call, (_OWNER, 62))  # 下限 2 秒
         self.assertFalse(profile._samples)
-        for _ in range(4):
+        for _ in range(2):
             await self.sample(call, (_OWNER, 180))
-        self.assertEqual([sample.frames for sample in profile._samples], [125] * 4)
-        self.assertIsNone(profile.template)  # 超过 15 秒但独立话轮不足
+        self.assertEqual([sample.frames for sample in profile._samples], [125] * 2)
+        self.assertIsNone(profile.template)  # 长话轮不拆分，最多计 4 秒
         call.close()
         call = self.service.call(_PEER, self.fail)
         await self.sample(call, (_OWNER, 63))
@@ -178,14 +178,14 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         call = self.service.call(_PEER, self.fail)
         await self.sample(call, (_WEAK, 125))
         self.assertFalse(profile._samples)
-        for count in (94, 94, 94, 94, 92):
-            await self.sample(call, (_OWNER, count))
-        self.assertEqual(sum(sample.frames for sample in profile._samples), 468)
-        self.assertIsNone(profile.template)  # 14.976 秒 + 5 轮不够
+        for _ in range(3):
+            await self.sample(call, (_OWNER, 104))
+        self.assertEqual(sum(sample.frames for sample in profile._samples), 312)
+        self.assertIsNone(profile.template)  # 3 轮但只有 9.984 秒
         await self.sample(call, (_OWNER, 63))
         self.assertIsNotNone(profile.template)
         profile.clear()
-        for pcm in (_OWNER, _BYSTANDER, _OWNER, _BYSTANDER, _OWNER):
+        for pcm in (_OWNER, _BYSTANDER, _OWNER):
             await self.sample(call, (pcm, 125))
         self.assertIsNone(profile.template)
         profile.clear()
@@ -198,21 +198,54 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
             await self.sample(call, (_OWNER, 125))
         self.assertIsNotNone(profile.template)
 
+    async def test_enrollment_uses_configured_threshold_and_logs_progress(self):
+        def embed(pcm):
+            return (1.0, 0.0) if _embed(pcm)[0] else (0.5, 0.75 ** 0.5)
+
+        for threshold, decision in ((0.35, "accept"), (0.55, "reject")):
+            with self.subTest(threshold=threshold):
+                self.service = self.service_with(embed, threshold=threshold)
+                profile = self.service.authorize(_PEER, True)
+                call = self.service.call(_PEER, self.fail)
+                with self.assertLogs("agent_companion.speech.speaker", "DEBUG") as diagnostic:
+                    await self.sample(call, (_OWNER, 32))
+                    await self.sample(call, (_OWNER, 64), (_BYSTANDER, 61))
+                    self.assertEqual(profile._samples[0].embedding is not None, decision == "accept")
+                    profile.clear()
+                    for pcm in (_OWNER, _BYSTANDER, _OWNER):
+                        await self.sample(call, (pcm, 125))
+                log = "\n".join(diagnostic.output)
+                for stage in ("enrollment_anchor", "enrollment_across_turns"):
+                    self.assertIn(f"stage={stage} score=0.5000 threshold={threshold:.4f} decision={decision}", log)
+                self.assertIn("outcome=too_short turn_seconds=1.02 collected_turns=0/3", log)
+                self.assertIn("collected_turns=1/3 collected_seconds=4.00/10", log)
+                self.assertIn("collected_turns=3/3 collected_seconds=12.00/10", log)
+                if decision == "accept":
+                    self.assertIn("outcome=template_ready", log)
+                    self.assertIsNotNone(profile.template)
+                else:
+                    self.assertIn("outcome=mixed_within_turn turn_seconds=3.07 collected_turns=0/3", log)
+                    self.assertIn("outcome=inconsistent_across_turns", log)
+                    self.assertIsNone(profile.template)
+                self.assertNotIn(_PEER.key, log)
+                self.assertNotIn(_ACCOUNT, log)
+
     async def test_enrollment_checks_middle_and_short_tail_of_long_turns(self):
         profile = self.service.authorize(_PEER, True)
         call = self.service.call(_PEER, self.fail)
-        # 头、尾都来自 A，中间有 5.8 秒 B；旧实现只检查头尾，会在五轮后错误生效。
-        for _ in range(5):
+        # 头、尾都来自 A，中间有 5.8 秒 B；只检查头尾会在三轮后错误生效。
+        for _ in range(3):
             await self.sample(call, (_OWNER, 63), (_BYSTANDER, 182), (_OWNER, 63))
         self.assertIsNone(profile.template)
-        self.assertEqual([(sample.embedding, sample.frames) for sample in profile._samples], [(None, 0)] * 5)
+        self.assertEqual(len(profile._samples), 3)
+        self.assertTrue(all(sample.embedding is None for sample in profile._samples))
         profile.clear()
         await self.sample(call, (_OWNER, 128), (_BYSTANDER, 9))
         self.assertIsNone(profile._samples[0].embedding)  # 约 288 ms 的短尾也参与核对
         profile.clear()
-        for _ in range(4):
+        for _ in range(2):
             await self.sample(call, (_OWNER, 308))
-        self.assertEqual([sample.frames for sample in profile._samples], [125] * 4)
+        self.assertEqual([sample.frames for sample in profile._samples], [125] * 2)
         await self.sample(call, (_OWNER, 308))
         self.assertIsNotNone(profile.template)
 
@@ -300,7 +333,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                     route.call_ended(stop)
 
         async def speak(voice):
-            for _ in range(3):
+            for _ in range(4):
                 _feed(voice, _OWNER, 32)
                 await _settle(self.service)
             _feed(voice, _QUIET, voice._end_frames)
@@ -315,7 +348,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(profile._samples)  # 未授权也照常转写，不录入声纹
         async with connected() as voice:
             self.service.authorize(_PEER, True)
-            for _ in range(5):
+            for _ in range(3):
                 await speak(voice)
             self.assertIsNotNone(profile.template)
             self.assertFalse(profile.effective)
@@ -541,17 +574,23 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         voice = VoiceChannel(_ASR(), _TTS(), _Vad(), _SETTINGS, asr_timeout=1, max_audio_seconds=120)
         voice.bind_speaker(self.service.call(_PEER, lambda: None))
         events = []
-        async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
-            _feed(voice, _BYSTANDER, 32)
-            await _settle(self.service)
-            _feed(voice, _BYSTANDER, 5)
-            _feed(voice, _QUIET, voice._end_frames)
-            self.assertFalse(events)
-            _feed(voice, _OWNER, 4)
-            self.assertFalse(events)
-            _feed(voice, _QUIET, voice._end_frames)
-            await _until(lambda: any(text for text, _ in events))
-            self.assertEqual(events[0], (None, True))
+        with self.assertLogs("agent_companion.speech.speaker", "DEBUG") as diagnostic:
+            async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
+                _feed(voice, _BYSTANDER, 32)
+                await _settle(self.service)
+                _feed(voice, _BYSTANDER, 5)
+                _feed(voice, _QUIET, voice._end_frames)
+                self.assertFalse(events)
+                _feed(voice, _OWNER, 4)
+                self.assertFalse(events)
+                _feed(voice, _QUIET, voice._end_frames)
+                await _until(lambda: any(text for text, _ in events))
+                self.assertEqual(events[0], (None, True))
+        log = "\n".join(diagnostic.output)
+        self.assertIn("stage=matching score=0.0000 threshold=0.5000 decision=reject reason=compared", log)
+        self.assertIn("stage=matching score=- threshold=0.5000 decision=accept reason=short_turn", log)
+        self.assertNotIn(_PEER.key, log)
+        self.assertNotIn(_ACCOUNT, log)
 
     async def test_rolling_uncertain_result_on_silence_keeps_only_unrejected_speech(self):
         for new_speech in (False, True):

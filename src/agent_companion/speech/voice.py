@@ -240,12 +240,12 @@ class VoiceChannel:
             self._speaker.close()
             self._speaker = None
         self._opening_gate = None
-        self._discard_enrollment()
+        self._discard_enrollment("call_ended")
 
-    def _discard_enrollment(self) -> None:
+    def _discard_enrollment(self, reason: str) -> None:
         turn, self._enrollment = self._enrollment, None
         if turn is not None:
-            turn.discard()
+            turn.discard(reason=reason)
 
     def _finish_enrollment(self) -> None:
         turn, self._enrollment = self._enrollment, None
@@ -257,7 +257,7 @@ class VoiceChannel:
         if turn is None or self._speaker is None:
             return
         if not self._speaker.valid(turn.revision):
-            self._discard_enrollment()
+            self._discard_enrollment("invalidated")
         elif hot:
             turn.append(pcm)
 
@@ -468,7 +468,7 @@ class VoiceChannel:
             # 不再记录尾音，但它仍属于原话轮；缺帧不视为静默。
             if missed:
                 # 溢出丢样可能发生在本帧内部，这一帧不算可信静默。
-                self._discard_enrollment()
+                self._discard_enrollment("capture_gap")
                 if self._stream_turn is not None:
                     self._log_capture_gap()
                     self._abort_stream_turn()
@@ -505,7 +505,7 @@ class VoiceChannel:
                 self._log_capture_gap()
             self._discard_gap = True
             self._opening_gate = None
-            self._discard_enrollment()
+            self._discard_enrollment("capture_gap")
             if self._record is not None:
                 self._turn_result(self._record, None)
             self._record = None

@@ -31,11 +31,10 @@ _MATCH_LAG = 9  # 288 ms
 _MIN_TURN = silence_frames(2)
 _ENROLLMENT_TAIL = silence_frames(0.32)
 _MAX_TURN = 4 * INPUT_RATE // INPUT_FRAMES
-_MIN_TOTAL = silence_frames(15)
-_MIN_TURNS = 5
-_MAX_TURNS = 8  # 8 个最短合格话轮也可以达标；矛盾样本随窗口自然淘汰。
-# 这是宁可多收集的录入一致性保护，不是校准过的在线拒绝阈值。
-_MIN_COHERENCE = 0.65
+_MIN_TOTAL_SECONDS = 10
+_MIN_TOTAL = silence_frames(_MIN_TOTAL_SECONDS)
+_MIN_TURNS = 3
+_MAX_TURNS = 8  # 矛盾样本随窗口自然淘汰。
 
 Embedding = tuple[float, ...]
 AudioFrame = tuple[bool, bytes]
@@ -55,11 +54,18 @@ def _similarity(left: Embedding, right: Embedding) -> float:
     return sum(a * b for a, b in zip(left, right))
 
 
-def _coherent(embeddings: Sequence[Embedding], threshold: float) -> bool:
-    return all(
-        len(left) == len(right) and _similarity(left, right) >= max(_MIN_COHERENCE, threshold)
-        for i, left in enumerate(embeddings) for right in embeddings[:i]
-    )
+def _log_comparison(stage: str, threshold: float, decision: str, reason: str, score: float | None = None) -> None:
+    if _LOG.isEnabledFor(logging.DEBUG):
+        _LOG.debug("speaker comparison; stage=%s score=%s threshold=%.4f decision=%s reason=%s",
+                   stage, "-" if score is None else f"{score:.4f}", threshold, decision, reason)
+
+
+def _coherent(left: Embedding, right: Embedding, threshold: float, *, stage: str) -> bool:
+    score = _similarity(left, right) if len(left) == len(right) else None
+    accepted = score is not None and score >= threshold
+    _log_comparison(stage, threshold, "accept" if accepted else "reject",
+                    "compared" if score is not None else "dimension_mismatch", score)
+    return accepted
 
 
 def _clear_pcm(pcm: bytes) -> bool:
@@ -146,15 +152,34 @@ class SpeakerProfile:
         self.effective = False
         self._samples.clear()
 
+    def log_enrollment(self, outcome: str, frames: int) -> None:
+        if _LOG.isEnabledFor(logging.INFO):
+            samples = [s for s in self._samples if s.embedding is not None]
+            _LOG.info("speaker enrollment; outcome=%s turn_seconds=%.2f collected_turns=%d/%d "
+                      "collected_seconds=%.2f/%d template_ready=%s", outcome, frames * INPUT_FRAMES / INPUT_RATE,
+                      len(samples), _MIN_TURNS, sum(s.frames for s in samples) * INPUT_FRAMES / INPUT_RATE,
+                      _MIN_TOTAL_SECONDS, self.template is not None)
+
     def add(self, sample: _Sample) -> None:
         self._samples.append(sample)
-        if len(self._samples) < _MIN_TURNS or sum(s.frames for s in self._samples) < _MIN_TOTAL:
+        if sample.embedding is None:
+            self.log_enrollment("mixed_within_turn", sample.frames)
             return
         embeddings = [s.embedding for s in self._samples if s.embedding is not None]
+        total_frames = sum(s.frames for s in self._samples if s.embedding is not None)
+        if len(embeddings) < _MIN_TURNS or total_frames < _MIN_TOTAL:
+            self.log_enrollment("collected", sample.frames)
+            return
         # 不按时长多数投票；看到矛盾的采样，需等近期连续同簇话轮重新达标。
-        if len(embeddings) != len(self._samples) or not _coherent(embeddings, self._threshold):
+        if len(embeddings) != len(self._samples):
+            self.log_enrollment("mixed_in_recent_turns", sample.frames)
+            return
+        if not all(_coherent(left, right, self._threshold, stage="enrollment_across_turns")
+                   for i, left in enumerate(embeddings) for right in embeddings[:i]):
+            self.log_enrollment("inconsistent_across_turns", sample.frames)
             return
         self.template = _normalize(tuple(map(sum, zip(*embeddings))))
+        self.log_enrollment("template_ready" if self.template is not None else "template_unavailable", sample.frames)
         self._samples.clear()
 
 
@@ -216,7 +241,10 @@ class SpeakerProfiles:
             self._job = None
 
     def extract(self, pcm: bytes) -> Embedding | None:
-        return self._embed(pcm) if _clear_pcm(pcm) else None
+        if not _clear_pcm(pcm):
+            _LOG.debug("speaker embedding skipped; reason=low_level_or_clipping")
+            return None
+        return self._embed(pcm)
 
     def match(self, pcm: bytes, template: Embedding) -> float | None:
         embedding = self.extract(pcm)
@@ -237,7 +265,9 @@ class EnrollmentTurn:
         self._sum: Embedding | None = None
         self._ended = self._discarded = self._mixed = False
 
-    def discard(self) -> None:
+    def discard(self, *, reason: str | None = None) -> None:
+        if reason is not None and not self._discarded:
+            self._call.profile.log_enrollment(reason, self._total)
         self._discarded = True
         self._frames.clear()
         self._tail = ()
@@ -266,7 +296,7 @@ class EnrollmentTurn:
             return
         job = self._call.extract(frames) if self._job is None else None
         if job is None:
-            self.discard()
+            self.discard(reason="inference_busy")
             return
         self._job = job
         job.add_done_callback(self._complete)
@@ -276,16 +306,20 @@ class EnrollmentTurn:
             return
         self._job = None
         vector = job.result() if not job.cancelled() else None
-        if not self._valid() or vector is None:
-            self.discard()
+        if not self._valid():
+            self.discard(reason="invalidated")
+            return
+        if vector is None:
+            self.discard(reason="embedding_unavailable")
             return
         if self._anchor is None:
             self._anchor = self._previous = self._sum = vector
         else:
             assert self._previous is not None and self._sum is not None
             # 固定首段锚点防止渐变漂移，再与相邻段核对边界。
-            if (not _coherent((self._anchor, vector), self._call.threshold)
-                    or not _coherent((self._previous, vector), self._call.threshold)):
+            threshold = self._call.threshold
+            if (not _coherent(self._anchor, vector, threshold, stage="enrollment_anchor")
+                    or not _coherent(self._previous, vector, threshold, stage="enrollment_adjacent")):
                 self._mixed = True
                 self._frames.clear()
                 self._tail = ()
@@ -297,8 +331,10 @@ class EnrollmentTurn:
 
     def finish(self) -> None:
         self._ended = True
-        if not self._valid() or self._total < _MIN_TURN:
-            self.discard()
+        if not self._valid():
+            self.discard(reason="invalidated")
+        elif self._total < _MIN_TURN:
+            self.discard(reason="too_short")
         elif self._job is None:
             self._settle()
 
@@ -313,9 +349,11 @@ class EnrollmentTurn:
             return
         profile = self._call.profile
         if self._mixed:
-            profile.add(_Sample(None, 0))
+            profile.add(_Sample(None, self._total))
         elif self._sum is not None and (embedding := _normalize(self._sum)) is not None:
             profile.add(_Sample(embedding, self._total))
+        else:
+            self.discard(reason="embedding_unavailable")
         self.discard()
 
 
@@ -422,9 +460,18 @@ class OpeningGate:
         if window is not None:
             if window.job.done() or here - window.last >= _MATCH_LAG or ended:
                 self._window = None
-                score = (window.job.result() if window.job.done() and not window.job.cancelled()
-                         and here - window.last <= _MATCH_LAG else None)
+                if here - window.last > _MATCH_LAG or not window.job.done():
+                    score, reason = None, "result_late"
+                elif window.job.cancelled():
+                    score, reason = None, "result_cancelled"
+                else:
+                    score = window.job.result()
+                    reason = "compared" if score is not None and isfinite(score) else "score_unavailable"
                 accepted = self._call.decision(self._revision, score)
+                decision = "accept" if accepted is True else "reject" if accepted is False else "uncertain"
+                if accepted is None and reason == "compared":
+                    reason = "invalidated"
+                _log_comparison("matching", self._call.threshold, decision, reason, score)
                 if self._call.closed:
                     return ()
                 if accepted is True:
@@ -440,19 +487,25 @@ class OpeningGate:
                 return None
 
         if ended:
-            return () if self._long or self._rejected_at else self._audio(1)
+            if self._long or self._rejected_at:
+                return ()
+            _log_comparison("matching", self._call.threshold, "accept", "short_turn")
+            return self._audio(1)
         if not hot or len(self._hot) < _MATCH_FRAMES or here - self._rejected_at < _MATCH_STRIDE:
             return None
         self._long = True
         first = self._hot[0]
         if here - first >= _MATCH_SPAN:
             # 有效帧过于稀疏，无法在近期确认说话人。
+            _log_comparison("matching", self._call.threshold, "accept", "sparse_speech")
             return self._audio(max(here - _MATCH_SPAN, self._rejected_at + 1))
         # 首次判定保留 64ms 前导；滚动判定只交接命中窗口与推理期间的新帧。
         start = first if self._rejected_at else max(1, first - 2)
         audio = self._audio(first)
         job = self._call.compare(b"".join(frame for voiced, frame in audio if voiced), self._template)
         if job is None:
-            return self._uncertain(start)
+            buffered = self._uncertain(start)
+            _log_comparison("matching", self._call.threshold, "accept" if buffered else "uncertain", "inference_busy")
+            return buffered
         self._window = _Window(start, here, job)
         return None
