@@ -1558,7 +1558,9 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
 
                 with closing(History(path)) as history:
                     def submit(deliveries):
-                        self.assertEqual(deliveries, (MessageDelivery(Message("user", "只消费一次"), "trigger"),))
+                        self.assertEqual(deliveries, (
+                            MessageDelivery(Message("user", "只消费一次"), "trigger", feishu_private_text=True),
+                        ))
                         self.assertFalse(history.has_pending_feishu_input(_PEER))
                         raise RuntimeError("synthetic failure after raw confirmation")
 

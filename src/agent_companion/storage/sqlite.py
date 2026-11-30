@@ -32,6 +32,16 @@ CREATE TABLE IF NOT EXISTS reply_model_origins (
     fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32)
 )
 """
+# v6 的独立附表；既有表及其语义不变，无需搬迁历史或更改 user_version。
+_FEISHU_SPEAKER_CONSENT = """
+CREATE TABLE IF NOT EXISTS feishu_speaker_consent (
+    account TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    authorized INTEGER NOT NULL CHECK (authorized IN (0, 1)),
+    PRIMARY KEY (account, peer)
+) WITHOUT ROWID
+"""
+
 _MESSAGE_COLUMNS = (
     "m.message_id, m.session_id, m.created_at, m.kind, m.parts, m.source, m.async_result, "
     "(SELECT json_group_object(call_id, output) FROM tool_results "
@@ -380,6 +390,7 @@ class History:
                         if statement.strip():
                             self._db.execute(statement)
                     self._db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                self._db.execute(_FEISHU_SPEAKER_CONSENT)
                 if feishu_private_owner is not None:
                     # 打开时只预检已有归属；空库由绑定事务认领。
                     self.check_feishu_private(feishu_private_owner)
@@ -423,6 +434,7 @@ class History:
             UNION ALL SELECT 1 FROM inbound_seen
             UNION ALL SELECT 1 FROM feishu_raw_batches
             UNION ALL SELECT 1 FROM feishu_recovery
+            UNION ALL SELECT 1 FROM feishu_speaker_consent
             UNION ALL SELECT 1 FROM message_search
             LIMIT 1
             """).fetchone() is not None
@@ -448,6 +460,26 @@ class History:
         if self._has_history():
             raise FeishuBindingError("现有数据库有历史但没有飞书账号绑定；请保留旧数据库并配置新的数据库路径。")
         return None
+
+    def feishu_speaker_authorization(self, account: str, peer: str) -> bool | None:
+        if self.check_feishu_private(account) is None:
+            raise FeishuBindingError("飞书声纹授权需要已绑定的服务账号。")
+        row = self._db.execute(
+            "SELECT authorized FROM feishu_speaker_consent WHERE account = ? AND peer = ?", (account, peer)
+        ).fetchone()
+        return bool(row["authorized"]) if row is not None else None
+
+    def set_feishu_speaker_authorization(self, account: str, peer: str, authorized: bool) -> None:
+        if type(authorized) is not bool:
+            raise ValueError("speaker authorization must be a boolean")
+        with self._input_transaction(retryable_io=False, commit_unknown_on_db_error=True):
+            self._db.execute("BEGIN IMMEDIATE")
+            if self.check_feishu_private(account) is None:
+                raise FeishuBindingError("飞书声纹授权需要已绑定的服务账号。")
+            self._db.execute("""
+                INSERT INTO feishu_speaker_consent (account, peer, authorized) VALUES (?, ?, ?)
+                ON CONFLICT (account, peer) DO UPDATE SET authorized = excluded.authorized
+                """, (account, peer, authorized))
 
     def ensure_main_agent(self, session_id: str) -> Agent:
         """按内部 Session 键建立可复用的主 Agent。"""

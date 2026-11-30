@@ -2,12 +2,13 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
+from types import MappingProxyType
 from typing import Any
 
-from ..protocol import ToolCall, ToolSpec
+from ..protocol import FeishuContactInput, ToolCall, ToolSpec
 from ..workspace import Workspace
 from ._tool_output import limit_tool_output
 
@@ -30,6 +31,9 @@ class ToolContext:
     agent_id: str | None = None
     workspace: Workspace | None = None
     reply_id: str | None = None
+    feishu_contact_refs: Mapping[str, FeishuContactInput] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False)
+    declare_voice_opening: Callable[[], bool] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

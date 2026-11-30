@@ -18,10 +18,13 @@ from .protocol import Channel, ChannelUser, Model, TextSender
 from .runtime.compaction import Compactions
 from .runtime.engine import Runtime
 from .runtime.send_text import TextSendBinding
+from .runtime.speaker_tools import make_speaker_tools
 from .runtime.sqlite_access import SQLiteAccess
 from .runtime.subtasks import AgentRole, AgentTree, ModelBinding
+from .runtime.tools import Tool
 from .session_scheduler import SessionSchedulers
 from .speech.asr import ASRAdapter, ASRCapabilities, FileASR, StreamingASR
+from .speech.speaker import CampPlus, SpeakerProfiles
 from .speech.tts import StreamingTTS
 from .speech.vad import VoiceSetupError
 from .storage.sqlite import Agent, History
@@ -57,7 +60,7 @@ async def running_agent(
     session_id: str, roles: Mapping[str, AgentRole], agent: Agent | None = None,
     user: ChannelUser | None = None, text_sender: TextSender | None = None,
     retry_sqlite_locks: bool = False, compactions: Compactions | None = None,
-    schedulers: SessionSchedulers | None = None,
+    schedulers: SessionSchedulers | None = None, root_tools: tuple[Tool, ...] = (),
 ) -> AsyncIterator[tuple[Runtime, AgentTree]]:
     """组装一条主路由的 Agent 树；注入的压缩管理器由应用入口关闭。"""
     if schedulers is None:
@@ -87,7 +90,8 @@ async def running_agent(
             workspace = Workspace.for_user(settings.workspace_root, user.key)
         tree = AgentTree(agent, history, models, roles=roles,
                          schedulers=schedulers, text_binding=text_binding,
-                         retry_sqlite_locks=retry_sqlite_locks, compactions=compactions, workspace=workspace)
+                          retry_sqlite_locks=retry_sqlite_locks, compactions=compactions, workspace=workspace,
+                          root_tools=root_tools)
         yield tree.bind_root(channel, owner), tree
     finally:
         try:
@@ -145,6 +149,7 @@ async def prepare_private_feishu(
             sqlite = SQLiteAccess(retry_locks=True, stopped=lambda: False)
             await sqlite.write_input(lambda: db.interrupt_agent_work(reason="restart"))
             incoming = None
+            speakers = None
             if feishu.mode == "voice":
                 if tts is None:
                     raise VoiceSetupError("voice_tts_settings_required")
@@ -153,6 +158,9 @@ async def prepare_private_feishu(
                 from .feishu_calls import IncomingCalls
 
                 desktop = MacCallDesktop()
+                speaker_model, reject_threshold = settings.voice.speaker_model, settings.voice.speaker_reject_threshold
+                if speaker_model is not None and reject_threshold is not None:
+                    speakers = SpeakerProfiles(db, identity, threshold=reject_threshold, embed=CampPlus(speaker_model))
 
                 async def prepare_voice() -> tuple[VoiceChannel, AudioDevice]:
                     # VAD 的音频状态只属于本通，即使上一通的推理线程仍在退出。
@@ -166,11 +174,15 @@ async def prepare_private_feishu(
             try:
                 await run_private_chats(
                     discovery, db, file_asr, account=account, started_ms=started_ms, incoming=incoming,
-                    schedulers=schedulers, workspace_root=settings.workspace_root,
+                    schedulers=schedulers, workspace_root=settings.workspace_root, speakers=speakers,
                     open_agent=lambda agent, channel, user: running_agent(
                         settings, db, model, channel, session_id=agent.session_id, agent=agent, roles=roles, user=user,
                         text_sender=channel.send_plain_text, retry_sqlite_locks=True,
-                        compactions=compactions, schedulers=schedulers))
+                        compactions=compactions, schedulers=schedulers,
+                        root_tools=(make_speaker_tools(speakers, user, session_id=agent.session_id,
+                                                       agent_id=agent.agent_id, sqlite=sqlite,
+                                                       send_text=channel.send_plain_text)
+                                    if speakers is not None else ())))
             finally:
                 await compactions.close()
 

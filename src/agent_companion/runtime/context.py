@@ -63,13 +63,17 @@ class _AssembledContext:
     summary: Summary | None
     blocks: tuple[_Projection, ...]
 
-    def messages(self, cut: int | None = None) -> list[Message]:
-        return _summary_message(self.summary) + _protocol_messages(self.blocks[:cut])
+    def messages(self, cut: int | None = None, *,
+                 project: Callable[[int, Message], Message] | None = None) -> list[Message]:
+        blocks = self.blocks[:cut]
+        body = (_protocol_messages(blocks) if project is None else
+                [project(block.end_id, message) for block in blocks for message in block.messages])
+        return _summary_message(self.summary) + body
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedContext:
-    protected_from: int  # 当前请求的最小保留边界，工具续轮时推进到最近收口的工具组。
+    protected_from: int  # 当前请求最早需保留的消息（含工具续轮仍可用的原始依据）。
     run_start: RunStart
     summary: Summary | None
     blocks: tuple[_Projection, ...]

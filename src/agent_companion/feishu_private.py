@@ -14,15 +14,16 @@ from typing import TYPE_CHECKING
 
 from .channels.feishu.channel import FeishuChannel, FeishuInput, FeishuPoller, private_session_id
 from .channels.feishu.cli import FeishuDiscovery
-from .protocol import ChannelUser, Message, MessageDelivery, ReplyDelivery, ReplyStream
+from .protocol import ChannelUser, Message, MessageDelivery, ReplyDelivery, ReplyStream, VoiceOpening
 from .runtime.engine import Runtime
 from .runtime.subtasks import AgentTree
 from .session_scheduler import SessionScheduler, SessionSchedulers
 from .speech.asr import FileASR
-from .storage.sqlite import Agent, FeishuRawConfirmationUnresolved, History, is_sqlite_lock_error
+from .storage.sqlite import Agent, FeishuBindingError, FeishuRawConfirmationUnresolved, History, is_sqlite_lock_error
 
 if TYPE_CHECKING:
     from .feishu_calls import IncomingCalls
+    from .speech.speaker import SpeakerProfiles
     from .speech.voice import VoiceChannel
 
 
@@ -32,8 +33,10 @@ _OpenAgent = Callable[[Agent, FeishuChannel, ChannelUser], AbstractAsyncContextM
 
 class _Route:
     def __init__(self, discovery: FeishuDiscovery, user: ChannelUser, *, history: History, open_agent: _OpenAgent,
-                 schedulers: SessionSchedulers, inputs: FeishuInput, on_text_input: Callable[[], None]) -> None:
+                 schedulers: SessionSchedulers, inputs: FeishuInput, on_text_input: Callable[[], None],
+                 speakers: SpeakerProfiles | None = None) -> None:
         self._history = history
+        self._speakers = speakers
         self._inputs = inputs
         self._on_text_input = on_text_input
         self._user = user
@@ -110,11 +113,43 @@ class _Route:
         def can_wake() -> bool:
             return voice.can_wake and check_window() and voice.can_wake and self._inbox_empty()
 
+        def current() -> bool:
+            return self._stop_call == stop and self._select_call is select and not voice.failed
+
+        def still_bound() -> bool:
+            # 桌面检查可同步解绑和关停 VoiceChannel，检查后需要再次确认。
+            return current() and check_window() and current()
+
         scheduler.call_started(stop)
         self._select_call = select
         self._can_wake_call = can_wake
+        deliveries = []
+        if self._speakers is not None:
+            def matching_active() -> None:
+                scheduler.submit_internal(MessageDelivery(Message("state_event", "声音匹配已生效。"), "record"))
+
+            try:
+                speaker = self._speakers.call(self._user, matching_active, still_bound=still_bound)
+            except (DatabaseError, FeishuBindingError) as exc:
+                # 不因可选功能读不到授权而拒接；不暂存音频、不猜测授权。
+                _LOG.warning("speaker state unavailable; using ordinary VAD (error_type=%s)", type(exc).__name__)
+            else:
+                voice.bind_speaker(speaker)
+                profile = speaker.profile
+                if profile.authorization is None and not profile.prompted:
+                    def available() -> bool:
+                        # 桌面查询可重入解绑；通话和授权都以检查后的值为准。
+                        return still_bound() and profile.authorization is None and not profile.prompted
+
+                    def confirm() -> None:
+                        if available():
+                            profile.prompted = True
+
+                    event = Message("state_event", "本通话可征求首次声音匹配采集授权；当前授权未决定。")
+                    deliveries.append(MessageDelivery(event, "record", voice_opening=VoiceOpening(available, confirm)))
         event = Message("state_event", f"通话已接通 - {started_at.isoformat(sep=' ', timespec='seconds')}")
-        self._submit_messages((MessageDelivery(event, "trigger"),))
+        connected = MessageDelivery(event, "trigger")
+        self._submit_messages((*deliveries, connected))
         return True
 
     def call_input(self, stop: Callable[[], None], text: str | None, input_active: bool | None) -> None:
@@ -206,7 +241,7 @@ class _Route:
 
 async def run_private_chats(discovery: FeishuDiscovery, history: History, asr: FileASR, *, account: ChannelUser,
                             started_ms: int, open_agent: _OpenAgent, schedulers: SessionSchedulers, workspace_root: Path,
-                            incoming: IncomingCalls | None = None) -> None:
+                            incoming: IncomingCalls | None = None, speakers: SpeakerProfiles | None = None) -> None:
     inputs = FeishuInput(discovery, asr, history, workspace_root=workspace_root)
     routes: dict[ChannelUser, _Route] = {}
     tasks: list[asyncio.Task[None]] = []
@@ -220,7 +255,8 @@ async def run_private_chats(discovery: FeishuDiscovery, history: History, asr: F
             route = routes.get(user)
             if route is None:
                 route = _Route(discovery, user, history=history, open_agent=open_agent,
-                               schedulers=schedulers, inputs=inputs, on_text_input=poller.note_input)
+                               schedulers=schedulers, inputs=inputs, on_text_input=poller.note_input,
+                               speakers=speakers)
                 routes[user] = route
                 tasks.append(group.create_task(route.run()))
             return route

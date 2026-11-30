@@ -118,7 +118,8 @@ class MessageNormalizer:
             return _required(await self._asr.transcribe(AudioFile(data)))
         return self._post(raw.message_id, _post_body(content))
 
-    async def finish(self, items: list[NormalizedContent], workspace: Workspace, *, budget: int) -> list[Message]:
+    async def finish(self, items: list[NormalizedContent], workspace: Workspace, *, budget: int,
+                     delivered_indices: list[int] | None = None) -> list[Message]:
         # 先为整批文字与图片占位留空间。按原序下载和保存，一张成功才扣它的编码增量。
         placeholder_cost = _text_bytes(OMITTED_INPUT_IMAGE.text) + 32
 
@@ -134,9 +135,11 @@ class MessageNormalizer:
         remaining = budget - sum(64 + body_bytes(content) for content in items)
         final = []
         failed = False
-        for content in items:
+        for index, content in enumerate(items):
             if isinstance(content, str):
                 final.append(Message("user", content))
+                if delivered_indices is not None:
+                    delivered_indices.append(index)
                 continue
             standalone = isinstance(content, _ImageResource)
             parts: list[Part] = []
@@ -167,6 +170,8 @@ class MessageNormalizer:
                 remaining += 64 + placeholder_cost  # 未交付的单图不保留占位预算。
             else:
                 final.append(Message("user", tuple(parts)))
+                if delivered_indices is not None:
+                    delivered_indices.append(index)
         if failed:
             _LOG.warning("Feishu input image could not be downloaded, validated or saved")
         return final

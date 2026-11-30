@@ -16,6 +16,7 @@ from ..protocol import DeliveryStatus, Receipt, ReplyStream
 from .asr import MAX_AUDIO_BYTES, AsrError, AudioFile, FileASR, StreamingASR
 from .audio import AudioDevice, AudioFormat
 from .playback import VoiceOutput
+from .speaker import AudioFrame, CallSpeaker, EnrollmentTurn, OpeningGate
 from .tts import StreamingTTS
 from .vad import INPUT_BYTES, INPUT_RATE, SAMPLE_BYTES, VoiceDetector, VoiceSetupError, silence_frames
 from .voice_segments import SegmentJob, SegmentedTurn
@@ -168,6 +169,9 @@ class VoiceChannel:
         self._stream_in_flight: StreamingTurn | None = None
         self._hot_frames = self._quiet_frames = 0
         self._discard_gap = False
+        self._speaker: CallSpeaker | None = None
+        self._opening_gate: OpeningGate | None = None
+        self._enrollment: EnrollmentTurn | None = None
         self._preroll: deque[bytes] = deque(maxlen=settings.speech_frames + 3)
         pause = settings.segment_pause_seconds
         self._end_frames = silence_frames(settings.silence_seconds, strict=pause is not None)
@@ -207,12 +211,19 @@ class VoiceChannel:
     def _input_active(self) -> bool:
         return self._speaking or self._ignoring_tail or self._pending > 0
 
+    def bind_speaker(self, speaker: CallSpeaker) -> None:
+        """由已确认的飞书来电路由在打开收音前绑定，非飞书语音不使用。"""
+        if self._speaker is not None or self._io_stopped:
+            raise RuntimeError("speaker binding is not available")
+        self._speaker = speaker
+
     def enable_capture(self) -> None:
         self._capture.enable()
 
     def stop_io(self) -> None:
         """同步关闭输入和清除待播；设备和网络请求由 connected 收尾。"""
         self._io_stopped = True
+        self._close_speaker()
         self._capture.close()
         self._speaking = self._ignoring_tail = False
         self._tail_recording = None
@@ -224,7 +235,35 @@ class VoiceChannel:
         self._output.interrupt()
         self._stop_transcription()
 
-    def _begin_turn(self) -> None:
+    def _close_speaker(self) -> None:
+        if self._speaker is not None:
+            self._speaker.close()
+            self._speaker = None
+        self._opening_gate = None
+        self._discard_enrollment()
+
+    def _discard_enrollment(self) -> None:
+        turn, self._enrollment = self._enrollment, None
+        if turn is not None:
+            turn.discard()
+
+    def _finish_enrollment(self) -> None:
+        turn, self._enrollment = self._enrollment, None
+        if turn is not None:
+            turn.finish()
+
+    def _collect_speaker_frame(self, hot: bool, pcm: bytes) -> None:
+        turn = self._enrollment
+        if turn is None or self._speaker is None:
+            return
+        if not self._speaker.valid(turn.revision):
+            self._discard_enrollment()
+        elif hot:
+            turn.append(pcm)
+
+    def _begin_turn(self, buffered: tuple[AudioFrame, ...] | None = None) -> None:
+        if self._io_stopped:
+            return
         self._speaking = True
         self._quiet_frames = 0
         self._obsolete_until = asyncio.get_running_loop().time()
@@ -237,11 +276,11 @@ class VoiceChannel:
         if self._io_stopped:  # 开口事件本身可能同步发现通话已经解绑。
             return
         if not self._discard_gap:
-            preroll = b"".join(self._preroll)
-            speech_bytes = self._hot_frames * INPUT_BYTES
-            # 上限太短时先放入已确认的人声，不让开口前的静默占满。
-            first_speech = len(preroll) - speech_bytes
-            lead_in = min(first_speech, max(0, self._max_recording_bytes - speech_bytes))
+            if buffered is None and self._speaker is not None:
+                self._enrollment = self._speaker.enrollment()
+                if self._enrollment is not None:
+                    for pcm in tuple(self._preroll)[-self._hot_frames:]:
+                        self._enrollment.append(pcm)
             if self._streaming is not None:
                 if self._pending < _MAX_ASR_TURNS:
                     turn = self._stream_turn = StreamingTurn(monotonic())
@@ -256,7 +295,21 @@ class VoiceChannel:
                 # 整轮文件路径此时的 bytearray 尚为空，不按真假值选择。
                 self._interrupted_turn = (self._record if self._record is not None else
                                           self._stream_turn or self._segment_turn)
-            self._record_audio(preroll[first_speech - lead_in:], hot=True)
+            if buffered is None:
+                preroll = b"".join(self._preroll)
+                speech_bytes = self._hot_frames * INPUT_BYTES
+                # 上限太短时先放入已确认的人声，不让开口前的静默占满。
+                first_speech = len(preroll) - speech_bytes
+                lead_in = min(first_speech, max(0, self._max_recording_bytes - speech_bytes))
+                self._record_audio(preroll[first_speech - lead_in:], hot=True)
+            else:
+                heard_voice = False
+                for hot, pcm in buffered:
+                    heard_voice |= hot
+                    if heard_voice:
+                        self._process(False, hot, pcm)
+                    elif self._max_recording_bytes >= (len(buffered) + 1) * INPUT_BYTES:
+                        self._record_audio(pcm, hot=False)
         self._preroll.clear()
 
     def _record_audio(self, pcm: bytes, *, hot: bool) -> None:
@@ -363,6 +416,7 @@ class VoiceChannel:
         self._discard_gap = False
         self._hot_frames = 0
         if not ignore_tail:
+            self._finish_enrollment()
             self._quiet_frames = 0
         if self._streaming is not None:
             if not ignore_tail:
@@ -414,6 +468,7 @@ class VoiceChannel:
             # 不再记录尾音，但它仍属于原话轮；缺帧不视为静默。
             if missed:
                 # 溢出丢样可能发生在本帧内部，这一帧不算可信静默。
+                self._discard_enrollment()
                 if self._stream_turn is not None:
                     self._log_capture_gap()
                     self._abort_stream_turn()
@@ -427,7 +482,9 @@ class VoiceChannel:
                 self._quiet_frames = 0
                 return
             self._quiet_frames = 0 if hot else self._quiet_frames + 1
+            self._collect_speaker_frame(hot, pcm)
             if self._quiet_frames >= self._end_frames:
+                self._finish_enrollment()
                 self._ignoring_tail = False
                 self._quiet_frames = 0
                 if self._streaming is not None:
@@ -447,6 +504,8 @@ class VoiceChannel:
             if not self._discard_gap:
                 self._log_capture_gap()
             self._discard_gap = True
+            self._opening_gate = None
+            self._discard_enrollment()
             if self._record is not None:
                 self._turn_result(self._record, None)
             self._record = None
@@ -463,17 +522,37 @@ class VoiceChannel:
             self._hot_frames = self._quiet_frames = 0
             return  # 缺口可能在本帧内部；不能用它结束话轮或拼入后续录音。
         if not self._speaking:
+            if self._opening_gate is not None:
+                buffered = self._opening_gate.feed(hot, pcm)
+                if buffered is not None:
+                    self._opening_gate = None
+                    if buffered:
+                        self._begin_turn(buffered)
+                return
             if self._discard_gap:
                 self._quiet_frames = 0 if hot else self._quiet_frames + 1
                 if self._quiet_frames >= self._end_frames:
                     self._discard_gap = False
+                elif self._speaker is not None and self._speaker.can_match():
+                    # 缺口不能替待判候选绕过门控、打断播报或将 Runtime 留在收音状态。
+                    return
             if not self._discard_gap:
                 self._preroll.append(pcm)
             self._hot_frames = self._hot_frames + 1 if hot else 0
             if self._hot_frames >= self._settings.speech_frames:
-                self._begin_turn()
+                gate = self._speaker.gate(self._end_frames) if self._speaker and not self._discard_gap else None
+                if gate is None:
+                    self._begin_turn()
+                else:
+                    self._opening_gate = gate
+                    first = len(self._preroll) - self._hot_frames
+                    for index, frame in enumerate(self._preroll):
+                        gate.feed(index >= first, frame)  # 初始至多 15 帧人声，尚不足一次比对。
+                    self._preroll.clear()
+                    self._hot_frames = 0
             return
         self._quiet_frames = 0 if hot else self._quiet_frames + 1
+        self._collect_speaker_frame(hot, pcm)
         if self._quiet_frames >= self._end_frames:
             self._finish_turn()
             return
@@ -523,6 +602,7 @@ class VoiceChannel:
             return
         # 不改走文字，不取消模型或工具；当前回复按已发进度失败收尾。
         self._failed = True
+        self._close_speaker()
         self._speaking = self._ignoring_tail = False
         self._tail_recording = None
         self._tail_text = None

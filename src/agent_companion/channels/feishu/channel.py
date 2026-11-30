@@ -257,6 +257,7 @@ class FeishuInput:
         self, user: ChannelUser, batch_id: int,
     ) -> tuple[tuple[MessageDelivery, ...], list[str | None], bool]:
         received = []
+        private_text: set[int] = set()
         audio = []
         for row in self._history.read_feishu_raw(user.key, batch_id):
             raw = IncomingMessage(*row)
@@ -269,10 +270,15 @@ class FeishuInput:
             if raw.kind == "audio":
                 audio.append(normalized if isinstance(normalized, str) else None)
             if normalized is not None:
+                if raw.kind == "text" and isinstance(normalized, str) and normalized.strip():
+                    private_text.add(len(received))
                 received.append(normalized)
         workspace = Workspace.for_user(self._workspace_root, user.key)
-        messages = await self._normalizer.finish(received, workspace, budget=self._batch_budget)
-        deliveries = tuple(MessageDelivery(message, "trigger") for message in messages)
+        indices: list[int] = []
+        messages = await self._normalizer.finish(received, workspace, budget=self._batch_budget,
+                                                  delivered_indices=indices)
+        deliveries = tuple(MessageDelivery(message, "trigger", feishu_private_text=index in private_text)
+                           for index, message in zip(indices, messages, strict=True))
         # 只有普通文字和成功转写是 str；组装消息后，单段图片占位也可能表现为文字。
         has_text = any(isinstance(item, str) for item in received)
         # 只保留已保存的引用，不在确认退避期间保留媒体原始字节。

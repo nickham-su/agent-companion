@@ -9,6 +9,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 
 REPLAY_KEY_BYTES = 16
+FeishuContactInput = Literal["private_text", "call_transcript"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +133,14 @@ class DelegatedInput:
             raise ValueError("invalid delegated input identifier")
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class VoiceOpening:
+    """当前通话的询问机会；只随事件投递进入本次 Run，不写历史。"""
+
+    available: Callable[[], bool] = field(repr=False)
+    confirm: Callable[[], None] = field(repr=False)
+
+
 @dataclass(frozen=True, slots=True)
 class MessageDelivery:
     """交给运行时的一条消息；投递意图、实时转写标记及录入关联不属于历史消息。"""
@@ -140,6 +149,8 @@ class MessageDelivery:
     intent: Literal["trigger", "record"]
     delegation: DelegatedInput | None = field(default=None, kw_only=True)
     voice_transcript: bool = field(default=False, kw_only=True)
+    feishu_private_text: bool = field(default=False, kw_only=True)
+    voice_opening: VoiceOpening | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
         message = self.message
@@ -151,6 +162,13 @@ class MessageDelivery:
         if not all((message.kind == "user" and isinstance(part, Image))
                    or (isinstance(part, Text) and part.private is None) for part in message.parts):
             raise ValueError("invalid runtime message parts")
+        if self.feishu_private_text and (message.source != UserSource("human") or self.intent != "trigger"
+                                         or self.voice_transcript or self.delegation is not None
+                                         or not any(isinstance(part, Text) and part.text.strip() for part in message.parts)):
+            raise ValueError("invalid Feishu private text delivery")
+        if self.voice_opening is not None and (not isinstance(self.voice_opening, VoiceOpening)
+                                               or message.kind != "state_event" or self.intent != "record"):
+            raise ValueError("invalid voice opening delivery")
         if self.delegation is not None and (not isinstance(self.delegation, DelegatedInput)
                                             or self.intent != "trigger" or message.source != UserSource("human")):
             raise ValueError("invalid delegated delivery")

@@ -9,25 +9,29 @@ from dataclasses import dataclass, replace
 from itertools import islice
 import logging
 from sqlite3 import OperationalError
+from types import MappingProxyType
 from typing import Literal
 from uuid import uuid4
 
 from ..config import RuntimeSettings
 from ..model_diagnostics import ModelRequestDiagnostics, failure_category
-from ..protocol import (AgentReply, AssistantPartsReady, Channel, DeliveryStatus, InputUsage, Message, MessageDelivery,
-                        Model, ModelClosing, ModelError, Part, Receipt, Reasoning, ReplyDelivery, ReplyInfo, ReplyStream,
-                        SelectableChannel, Text, TextDelta, ToolCall, ToolReady, validate_deliveries)
+from ..protocol import (AgentReply, AssistantPartsReady, Channel, DeliveryStatus, FeishuContactInput, InputUsage,
+                        Message, MessageDelivery, Model, ModelClosing, ModelError, Part, Receipt, Reasoning,
+                        ReplyDelivery, ReplyInfo, ReplyStream,
+                        SelectableChannel, Text, TextDelta, ToolCall, ToolReady, UserSource, VoiceOpening, validate_deliveries)
 from ..storage.sqlite import Agent, History, ReplyOutcome, RetryableInputWrite, is_sqlite_lock_error
 from ..workspace import Workspace
 from .compaction import Compactions
 from .context import Context, PreparedContext, RunStart
 from .model_deadline import ModelDeadline, model_deadline_at
 from .silent_end import SILENT_END_ACCEPTED, SILENT_END_TOOL_NAME
+from .speaker_tools import SPEAKER_MUTATION_TOOLS, STATUS as SPEAKER_STATUS
 from .sqlite_access import SQLiteAccess
 from .tools import TOOL_CANCELLED, ToolContext, Tools
 
 
 _LOG = logging.getLogger(__name__)
+_FreshInputs = dict[int, tuple[FeishuContactInput | None, VoiceOpening | None]]
 _DELIVERY_TIMEOUT = 120  # 无播放进展语义的回执通道（例如离线控制台）
 _MAX_RETIRED_MODELS = 2
 _MODEL_RETRY_BUDGET = 600
@@ -85,6 +89,7 @@ class _ReplyResult:
     tool_group_id: int | None = None
     text: str | None = None
     silent: bool = False
+    next_voice_opening: VoiceOpening | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,8 +290,9 @@ class Runtime:
         return any(item.voice_transcript for batch in islice(self._pending, skip, None) for item in batch)
 
     async def _record_pending(self, run_id: str, *, start: bool = False,
+                              fresh_inputs: _FreshInputs,
                               allow_merge: bool = False) -> tuple[list[int], bool, bool]:
-        def append() -> tuple[list[int], bool, int, bool]:
+        def append() -> tuple[list[int], bool, int, bool, tuple[MessageDelivery, ...]]:
             # 每次安全尝试都判断转写是否已入队；没有转写时只写队首。
             merged = allow_merge and self._has_pending_transcript()
             batch_count = len(self._pending) if merged else 1
@@ -296,17 +302,33 @@ class Runtime:
             else:
                 ids = self.history.append(self.session_id, (item.message for item in batch), retryable_io=True)
                 started = start and bool(ids) and any(item.intent == "trigger" for item in batch)
-            return ids, started, batch_count, merged
+            return ids, started, batch_count, merged, batch
 
         # 写入期间才到达的新输入可以再提供一次有界尝试；之前的入队不累积预算。
         self._input_retry_requested = False
         try:
-            ids, started, batch_count, merged = await self._sqlite.write_input(append)
+            ids, started, batch_count, merged, batch = await self._sqlite.write_input(append)
         except Exception as exc:
             raise _InputWriteFailed from exc
         # 只移除本次事务已确认的批次。
         for _ in range(batch_count):
             self._pending.popleft()
+        # 委派条目可能未写入。无法一一对应时不授予依据，不把某条的来源借给其他消息。
+        if len(ids) == len(batch):
+            names = {spec.name for spec in self._tools.specs}
+            needs_contact_refs = bool(SPEAKER_MUTATION_TOOLS & names)
+            for message_id, item in zip(ids, batch, strict=True):
+                source: FeishuContactInput | None = None
+                if (item.intent == "trigger" and item.delegation is None
+                        and item.message.source == UserSource("human")):
+                    if item.feishu_private_text:
+                        source = "private_text"
+                    elif item.voice_transcript and item.message.text.strip():
+                        source = "call_transcript"
+                if needs_contact_refs and item.message.kind == "user":
+                    fresh_inputs[message_id] = (source, None)
+                elif SPEAKER_STATUS in names and item.voice_opening is not None:
+                    fresh_inputs[message_id] = (None, item.voice_opening)
         _LOG.debug("runtime input recorded; run=%s messages=%d", run_id if started or not start else None, len(ids))
         return ids, started, merged
 
@@ -316,16 +338,17 @@ class Runtime:
         started = clock()
         recorded = False
         result = None
+        fresh_inputs: _FreshInputs = {}
         try:
             if trigger is None:
                 restart_from = self._restart_from
                 message_ids, recorded, merged = await self._record_pending(
-                    run_id, start=True, allow_merge=restart_from is not None)
+                    run_id, start=True, allow_merge=restart_from is not None, fresh_inputs=fresh_inputs)
                 self._restart_from = None
                 if recorded:
                     self._active_run = ActiveRun(run_id)
                     protected_from = restart_from if merged and restart_from is not None else message_ids[0]
-                    result = await self._run(run_id, protected_from)
+                    result = await self._run(run_id, protected_from, fresh_inputs=fresh_inputs)
             else:
                 self._restart_from = None
 
@@ -338,7 +361,7 @@ class Runtime:
                     recorded = True
                     self._active_run = ActiveRun(run_id)
                     result = await self._run(run_id, prepared.protected_from, first_context=prepared,
-                                             can_dispatch_first=can_start)
+                                              can_dispatch_first=can_start, fresh_inputs=fresh_inputs)
         except _InputWriteFailed as exc:
             self.last_failure = "input_write_failed"
             cause = exc.__cause__
@@ -433,29 +456,39 @@ class Runtime:
             return None
 
     async def _run(self, run_id: str, protected_from: int, *,
+                   fresh_inputs: _FreshInputs,
                    first_context: PreparedContext | None = None,
                    can_dispatch_first: Callable[[], bool] | None = None) -> _RunResult | None:
         def can_send() -> bool:
             return not self._closed
 
         run_start = None
+        voice_opening = None
         for index in range(self._settings.max_tool_rounds):
             if not can_send():
                 return None
             prepared = first_context if index == 0 else None
             while prepared is None:
                 pending_before_prepare = len(self._pending)
-                prepared = await self._prepare_run(run_id, protected_from, can_send=can_send, run_start=run_start)
+                # 续轮仍可使用本 Run 的原始证据和有效邀请；不可用的来源标签不阻止摘要。
+                keep_from = min(
+                    (message_id for message_id, (source, offer) in fresh_inputs.items()
+                     if message_id < protected_from
+                     and (source is not None or (offer is not None and offer.available()))),
+                    default=protected_from,
+                )
+                prepared = await self._prepare_run(run_id, keep_from, can_send=can_send, run_start=run_start)
                 if prepared is None:
                     return None
                 if self._has_pending_transcript(skip=pending_before_prepare):
                     # 准备上下文可能等待读锁；先纳入期间到达的转写，再取新快照。
                     while self._pending:
-                        await self._record_pending(run_id)
+                        await self._record_pending(run_id, fresh_inputs=fresh_inputs)
                     prepared = None
             run_start = prepared.run_start
             result = await self._reply(
-                run_id, prepared, can_dispatch=can_dispatch_first if index == 0 else None)
+                run_id, prepared, can_dispatch=can_dispatch_first if index == 0 else None,
+                fresh_inputs=fresh_inputs, voice_opening=voice_opening)
             if result.model_status != "complete":
                 if result.model_status != "model_interrupted" or self._reply_to_parent is not None:
                     self.last_failure = result.model_status
@@ -466,6 +499,8 @@ class Runtime:
                 return _RunResult(text=result.text)
             # 用结算后仍指向整批调用及结果的同一个消息 ID，而不是后来入队的用户输入。
             protected_from = result.tool_group_id
+            # 声明只绑定紧邻的后继请求，不追挂本请求已输出的正文，也不跨 Run。
+            voice_opening = result.next_voice_opening
             if index + 1 == self._settings.max_tool_rounds:
                 self.last_failure = "tool_round_limit"
                 return None
@@ -475,17 +510,49 @@ class Runtime:
             if not can_send():
                 return None
             while self._pending:
-                await self._record_pending(run_id)
+                await self._record_pending(run_id, fresh_inputs=fresh_inputs)
         return None
 
     async def _reply(self, run_id: str, prepared: PreparedContext, *,
-                     can_dispatch: Callable[[], bool] | None) -> _ReplyResult:
+                     can_dispatch: Callable[[], bool] | None,
+                     fresh_inputs: _FreshInputs, voice_opening: VoiceOpening | None) -> _ReplyResult:
         self._reply_commit_failed = False  # 新回复有自己的结算，不沿用上一条的失败。
         trigger_preempted = False
         loop = asyncio.get_running_loop()
         owner = asyncio.current_task()
         assert owner is not None
         info = ReplyInfo(uuid4().hex, self.session_id, run_id, loop.time())
+        contact_refs: dict[str, FeishuContactInput] = {}
+        declared_opening: VoiceOpening | None = None
+
+        def declare_voice_opening() -> bool:
+            nonlocal declared_opening
+            if declared_opening is None:
+                for block in reversed(prepared.blocks):
+                    entry = fresh_inputs.get(block.end_id)
+                    if entry is not None and (offer := entry[1]) is not None and offer.available():
+                        declared_opening = offer
+                        return True
+            return False
+
+        def project_input(message_id: int, message: Message) -> Message:
+            entry = fresh_inputs.get(message_id)
+            if entry is None or message.kind != "user":
+                return message
+            source, _ = entry
+            if source is None:
+                label = "本条不可作为声音设置操作的依据"
+            else:
+                ref = uuid4().hex[:12]
+                contact_refs[ref] = source
+                label = ("飞书私聊文字" if source == "private_text" else "实时通话转写") + f"；request_ref: {ref}"
+            # 仅修改本次模型请求的投影，不改历史、不进入后台摘要。
+            prefix = f"【Runtime 来源：{label}】\n"
+            for index, part in enumerate(message.parts):
+                if isinstance(part, Text):
+                    return replace(message, parts=(*message.parts[:index], replace(part, text=prefix + part.text),
+                                                   *message.parts[index + 1:]))
+            return replace(message, parts=(Text(prefix), *message.parts))
         # 真实 Agent 以父子关系为准；独立构造的 Runtime 视作主 Session。
         retry_model = self.agent is None or self.agent.parent_agent_id is None
         diagnostics = ModelRequestDiagnostics("reply", self._settings.model_timeout, run_id, info.reply_id)
@@ -743,7 +810,10 @@ class Runtime:
                             raise _ToolDispatchTimeout
                         context = ToolContext(self.session_id, run_id, call.id,
                                               agent_id=self.agent.agent_id if self.agent is not None else None,
-                                              workspace=self._workspace, reply_id=info.reply_id)
+                                               workspace=self._workspace, reply_id=info.reply_id,
+                                               feishu_contact_refs=MappingProxyType(contact_refs),
+                                              declare_voice_opening=declare_voice_opening
+                                              if call.name == SPEAKER_STATUS else None)
                         scheduled[call.id] = loop.create_task(run_tool(call, context))
 
         async def read_model() -> bool:
@@ -801,7 +871,7 @@ class Runtime:
 
             async with model_deadline_at(loop.time() + self._settings.model_timeout, stop_stream) as read_deadline:
                 assembled = await prepared.assemble(self._workspace)
-                request = assembled.messages()
+                request = assembled.messages(project=project_input if fresh_inputs else None)
                 if read_deadline.expired():
                     raise TimeoutError
                 if not can_start_attempt():
@@ -986,6 +1056,10 @@ class Runtime:
             if selected is not None and selected.require_complete_model and model_status != "complete":
                 # 不把收齐了一段不完整模型输出记成用户已收到的正文。
                 receipt = None
+            if (voice_opening is not None and model_status == "complete" and not scheduled
+                    and reply.voice_delivery and receipt is not None
+                    and receipt.status == DeliveryStatus.FULL and receipt.confirmed.strip()):
+                voice_opening.confirm()
             voice_incomplete = (reply.voice_delivery and receipt is not None
                                 and receipt.status != DeliveryStatus.FULL)
             if model_status == "model_cancelled" and voice_interrupted():
@@ -1052,7 +1126,7 @@ class Runtime:
             if model_status == "complete" and scheduled and (active := self._active_run) is not None:
                 self._active_run = replace(active, completed_tool_rounds=active.completed_tool_rounds + 1)
             return _ReplyResult(model_status, tool_group_id, generated_text or confirmed_text or None,
-                                silent=silent_end_requested)
+                                silent=silent_end_requested, next_voice_opening=declared_opening)
         finally:
             # 异常退出时先撤销工具（含还在等锁的调用），再等待可能延迟的模型收尾。
             for task in scheduled.values():

@@ -19,8 +19,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# 兼容旧版安装命令；语音依赖已由默认安装提供。
-voice = []
+# 基础语音依赖由默认安装提供；本地 CAM++ 声纹匹配是可选功能。
+voice = ["sherpa-onnx>=1.12.40,<2"]
 
 [project.scripts]
 agent-companion = "agent_companion.__main__:main"
