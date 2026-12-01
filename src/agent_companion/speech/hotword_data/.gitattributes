@@ -1,0 +1,2 @@
+# Preserve the pinned corpus bytes on all checkouts.
+en_50k.txt -text

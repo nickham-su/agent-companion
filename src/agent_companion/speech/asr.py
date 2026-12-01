@@ -1,12 +1,14 @@
 """文件和实时话轮转写契约。"""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 import io
 import re
 import struct
 from typing import Literal, Protocol
 import wave
+
+from .hotwords import HotwordSnapshot
 
 
 # 本地单文件字节保护；非 WAV 的时长仍由服务端校验。
@@ -110,10 +112,15 @@ class StreamingASR(Protocol):
         ...
 
 
+# 即时热词是可选的逐请求能力；帧迭代与取消契约和 StreamingASR 相同。
+StreamingHotwordASR = Callable[[AsyncIterator[bytes], HotwordSnapshot], Awaitable[str]]
+
+
 @dataclass(frozen=True, slots=True)
 class ASRCapabilities:
     file: FileASR | None = None
     streaming: StreamingASR | None = None
+    streaming_hotwords: StreamingHotwordASR | None = None  # 与 streaming 配套
 
 
 class ASRAdapter(Protocol):

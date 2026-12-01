@@ -29,3 +29,10 @@ agent-companion = "agent_companion.__main__:main"
 where = ["src"]
 include = ["agent_companion", "agent_companion.*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+"agent_companion.speech.hotword_data" = [
+    "en_50k.txt",
+    "FrequencyWords.md",
+    "CC-BY-SA-4.0.txt",
+]

@@ -23,7 +23,7 @@ from .runtime.sqlite_access import SQLiteAccess
 from .runtime.subtasks import AgentRole, AgentTree, ModelBinding
 from .runtime.tools import Tool
 from .session_scheduler import SessionSchedulers
-from .speech.asr import ASRAdapter, ASRCapabilities, FileASR, StreamingASR
+from .speech.asr import ASRAdapter, ASRCapabilities, FileASR, StreamingASR, StreamingHotwordASR
 from .speech.speaker import CampPlus, SpeakerProfiles
 from .speech.tts import StreamingTTS
 from .speech.vad import VoiceSetupError
@@ -165,7 +165,8 @@ async def prepare_private_feishu(
                 async def prepare_voice() -> tuple[VoiceChannel, AudioDevice]:
                     # VAD 的音频状态只属于本通，即使上一通的推理线程仍在退出。
                     return await asyncio.to_thread(_make_voice, settings, file_asr, tts,
-                                                   streaming=capabilities.streaming)
+                                                    streaming=capabilities.streaming,
+                                                    streaming_hotwords=capabilities.streaming_hotwords)
 
                 incoming = IncomingCalls(desktop, discovery, prepare_voice, account=account,
                                          idle_timeout=settings.voice.idle_timeout, copy_confirmed=feishu.voice_text_copy)
@@ -210,7 +211,8 @@ def _check_voice_settings(settings: Settings) -> None:
 
 
 def _make_voice(settings: Settings, asr: FileASR, tts: StreamingTTS, *,
-                streaming: StreamingASR | None = None) -> tuple[VoiceChannel, AudioDevice]:
+                streaming: StreamingASR | None = None,
+                streaming_hotwords: StreamingHotwordASR | None = None) -> tuple[VoiceChannel, AudioDevice]:
     from .channels.audio.macos import MacAudioDevice
     from .speech.vad import SileroVAD
     from .speech.voice import VoiceChannel
@@ -221,4 +223,5 @@ def _make_voice(settings: Settings, asr: FileASR, tts: StreamingTTS, *,
     audio = MacAudioDevice(voice.input_device, voice.output_device, voice.output_sample_rate)
     vad = SileroVAD(voice.vad_model)
     return VoiceChannel(asr, tts, vad, voice, asr_timeout=settings.asr_timeout,
-                        max_audio_seconds=settings.asr.max_audio_seconds, streaming=streaming), audio
+                         max_audio_seconds=settings.asr.max_audio_seconds, streaming=streaming,
+                         streaming_hotwords=streaming_hotwords), audio

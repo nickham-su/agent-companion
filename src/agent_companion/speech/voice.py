@@ -13,12 +13,14 @@ import wave
 
 from ..config import VoiceSettings, require_asr_audio_seconds
 from ..protocol import DeliveryStatus, Receipt, ReplyStream
-from .asr import MAX_AUDIO_BYTES, AsrError, AudioFile, FileASR, StreamingASR
+from .asr import MAX_AUDIO_BYTES, AsrError, AudioFile, FileASR, StreamingASR, StreamingHotwordASR
 from .audio import AudioDevice, AudioFormat
+from .hotwords import HotwordSnapshot
 from .playback import VoiceOutput
 from .speaker import AudioFrame, CallSpeaker, EnrollmentTurn, OpeningGate
 from .tts import StreamingTTS
 from .vad import INPUT_BYTES, INPUT_RATE, SAMPLE_BYTES, VoiceDetector, VoiceSetupError, silence_frames
+from .voice_hotwords import CallHotwords
 from .voice_segments import SegmentJob, SegmentedTurn
 from .voice_stream import StreamingTurn
 
@@ -132,7 +134,8 @@ class VoiceChannel:
     """只对当前语音生命周期投递；不因为打断取消主 Runtime。"""
 
     def __init__(self, asr: FileASR, tts: StreamingTTS, vad: VoiceDetector, settings: VoiceSettings, *,
-                 asr_timeout: float, max_audio_seconds: float, streaming: StreamingASR | None = None) -> None:
+                 asr_timeout: float, max_audio_seconds: float, streaming: StreamingASR | None = None,
+                 streaming_hotwords: StreamingHotwordASR | None = None) -> None:
         require_asr_audio_seconds(max_audio_seconds)
         file_samples = (MAX_AUDIO_BYTES - _WAV_HEADER_BYTES) // SAMPLE_BYTES
         if max_audio_seconds >= file_samples / INPUT_RATE:
@@ -149,6 +152,8 @@ class VoiceChannel:
         self._settings = settings
         self._asr_timeout = asr_timeout
         self._output = VoiceOutput(tts, settings)
+        self._streaming_hotwords = streaming_hotwords if streaming is not None else None
+        self._hotwords = CallHotwords() if self._streaming_hotwords is not None else None
         self._capture = _CaptureQueue()
         # 事件循环内的 FIFO，可摘除未被 worker 取得的流式话轮。
         self._turns: deque[bytes | SegmentJob | StreamingTurn] = deque()
@@ -192,7 +197,15 @@ class VoiceChannel:
         if self._input_active or reply.info.started_at <= self._obsolete_until:
             reply.abandon()
             return Receipt(reply.info.reply_id, DeliveryStatus.ZERO)
-        return await self._output.deliver(reply)
+        receipt = await self._output.deliver(reply)
+        if self._hotwords is not None:
+            self._hotwords.accept(receipt)
+        return receipt
+
+    @property
+    def hotword_snapshot(self) -> HotwordSnapshot | None:
+        """立即读取最近一次完成的结果，不等待后台刷新。"""
+        return None if self._hotwords is None else self._hotwords.snapshot
 
     @property
     def failed(self) -> bool:
@@ -223,6 +236,7 @@ class VoiceChannel:
     def stop_io(self) -> None:
         """同步关闭输入和清除待播；设备和网络请求由 connected 收尾。"""
         self._io_stopped = True
+        self._close_hotwords()
         self._close_speaker()
         self._capture.close()
         self._speaking = self._ignoring_tail = False
@@ -234,6 +248,11 @@ class VoiceChannel:
         self._preroll.clear()
         self._output.interrupt()
         self._stop_transcription()
+
+    def _close_hotwords(self) -> None:
+        hotwords, self._hotwords = self._hotwords, None
+        if hotwords is not None:
+            hotwords.close()
 
     def _close_speaker(self) -> None:
         if self._speaker is not None:
@@ -602,6 +621,7 @@ class VoiceChannel:
             return
         # 不改走文字，不取消模型或工具；当前回复按已发进度失败收尾。
         self._failed = True
+        self._close_hotwords()
         self._close_speaker()
         self._speaking = self._ignoring_tail = False
         self._tail_recording = None
@@ -790,7 +810,13 @@ class VoiceChannel:
 
         async def recognize() -> str:
             try:
-                text = await streaming.transcribe_stream(turn.frames(monotonic))
+                frames = turn.frames(monotonic)
+                with_hotwords = self._streaming_hotwords
+                snapshot = self.hotword_snapshot if with_hotwords is not None else None
+                if with_hotwords is not None and snapshot is not None and (snapshot.chinese or snapshot.english):
+                    text = await with_hotwords(frames, snapshot)
+                else:
+                    text = await streaming.transcribe_stream(frames)
                 # 适配器返回即验证；后台消费事后补到的停口或 EOF 不能使结果生效。
                 if turn.endpoint_at is None or not turn.exhausted:
                     raise AsrError("asr_premature_result")
@@ -924,6 +950,7 @@ class VoiceChannel:
         finally:
             self._on_input = None
             self._closed = True
+            self._close_hotwords()
             self._record = None
             self._segment_turn = None
             self._preroll.clear()

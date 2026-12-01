@@ -37,5 +37,10 @@ class SourceZipTests(unittest.TestCase):
             self.assertIn("tests/feishu_test_support.py", names)
             self.assertIn("src/agent_companion/runtime/_bash_launcher.py", names)
             self.assertIn("src/agent_companion/runtime/_child_exit.py", names)
+            self.assertEqual(
+                {Path(name).name for name in names
+                 if name.startswith("src/agent_companion/speech/hotword_data/")},
+                {"__init__.py", "en_50k.txt", "FrequencyWords.md", "CC-BY-SA-4.0.txt"},
+            )
             self.assertFalse(any(name.startswith("workspaces/") for name in names))
             self.assertFalse(any(custom_workspace.name in name for name in names))

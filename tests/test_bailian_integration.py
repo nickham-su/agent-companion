@@ -12,15 +12,17 @@ import httpx
 from agent_companion.__main__ import _serve
 from agent_companion.channels.feishu.messages import IncomingMessage, MessageNormalizer
 from agent_companion.config import ConfigError, MiniMaxConnection, load_settings
+from agent_companion.protocol import DeliveryStatus, Receipt
 from agent_companion.speech.audio import AudioFormat
 from agent_companion.speech.bailian_asr import BailianASR
 from agent_companion.speech.bailian_ws import ASR_MODEL, BailianConnection
+from agent_companion.speech.hotwords import HotwordSnapshot
 from agent_companion.speech.minimax import MiniMaxASR
 from agent_companion.speech.vad import INPUT_RATE
 
 from feishu_test_support import configured_roles, private_discovery
 from test_bailian_speech import _Socket, _opus
-from test_voice import _Device, _Vad, _until
+from test_voice import _Device, _Vad, _reply, _until
 from test_voice_segments import _Frames
 
 
@@ -173,6 +175,7 @@ class BailianStartupIntegrationTests(unittest.IsolatedAsyncioTestCase):
             voice, device = await incoming._voice_factory()
             events = []
             self.assertEqual(voice._segment_frames is None, use_bailian_asr)
+            self.assertEqual(voice._hotwords is not None, use_bailian_asr)
             async with voice.connected(device, lambda *event: events.append(event), capture_enabled=False):
                 frames = _Frames(voice)
                 hot = frames.push(True)
@@ -182,7 +185,19 @@ class BailianStartupIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("finish-task", sockets[-1].actions())
                 frames.push(False, voice._end_frames)
                 await _until(lambda: any(text for text, _ in events))
-            self.assertEqual(events, [(None, True), ("合成转写", False)])
+                if use_bailian_asr:
+                    confirmed = "合成确认正文" * 4
+                    reply = _reply("synthetic", confirmed)
+                    receipt = Receipt(reply.info.reply_id, DeliveryStatus.FULL, confirmed)
+                    snapshot = HotwordSnapshot(chinese=("合成术语",), english=("fixture",))
+                    with (patch.object(voice._output, "deliver", return_value=receipt),
+                          patch("agent_companion.speech.voice_hotwords.select_hotwords", return_value=snapshot)):
+                        self.assertIs(await voice.deliver(reply), receipt)
+                        await _until(lambda: voice.hotword_snapshot is snapshot)
+                    frames.push(True)
+                    frames.push(False, voice._end_frames)
+                    await _until(lambda: len(events) == 4)
+            self.assertEqual(events, [(None, True), ("合成转写", False)] * (2 if use_bailian_asr else 1))
             audio = [chunk async for chunk in voice._output._tts.synthesize("合成段", sample_rate=44_100)]
             self.assertEqual(audio, [pcm])
 
@@ -208,10 +223,13 @@ class BailianStartupIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(selected.connection, MiniMaxConnection)
                 self.assertTrue(request.headers["authorization"] == "Bearer " + selected.connection.api_key)
             payloads = [socket.messages[0]["payload"] for socket in sockets]
-            expected = (["opus", "pcm"] if use_bailian_asr else []) + (["pcm"] if use_bailian_tts else [])
+            expected = (["opus", "pcm", "pcm"] if use_bailian_asr else []) + (["pcm"] if use_bailian_tts else [])
             self.assertEqual([payload["parameters"]["format"] for payload in payloads], expected)
             if use_bailian_asr:
                 self.assertEqual(b"".join(x for x in sockets[0].messages if isinstance(x, bytes)), opus)
+                self.assertNotIn("vocabulary", payloads[0]["parameters"])
+                self.assertNotIn("vocabulary", payloads[1]["parameters"])
+                self.assertEqual(payloads[2]["parameters"]["vocabulary"], {"合成术语": 3, "fixture": 3})
             if use_bailian_tts:
                 self.assertEqual(payloads[-1]["parameters"]["sample_rate"], 44_100)
                 self.assertEqual(payloads[-1]["parameters"]["voice"], "longanhuan_v3.1")

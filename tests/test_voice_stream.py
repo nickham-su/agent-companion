@@ -3,12 +3,14 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from math import inf, nextafter
 import re
+from threading import Event
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
-from agent_companion.protocol import DeliveryStatus
+from agent_companion.protocol import DeliveryStatus, Receipt
 from agent_companion.speech.asr import AsrError
+from agent_companion.speech.hotwords import HotwordSnapshot
 from agent_companion.speech.vad import INPUT_BYTES, INPUT_RATE, SAMPLE_BYTES
 from agent_companion.speech.voice import VoiceChannel
 
@@ -40,9 +42,9 @@ class _StreamASR:
 
 
 @asynccontextmanager
-async def _channel(*handlers, timeout=0.5, max_seconds=120):
+async def _channel(*handlers, timeout=0.5, max_seconds=120, streaming_hotwords=None):
     live, file, device = _StreamASR(*handlers), _ASR(), _Device()
-    voice = VoiceChannel(file, _TTS(), _Vad(), _SETTINGS, streaming=live,
+    voice = VoiceChannel(file, _TTS(), _Vad(), _SETTINGS, streaming=live, streaming_hotwords=streaming_hotwords,
                          asr_timeout=timeout, max_audio_seconds=max_seconds)
     events = []
     async with voice.connected(device, lambda *event: events.append(event), capture_enabled=False):
@@ -446,23 +448,86 @@ class StreamingVoiceTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(events, [(None, True), (None, False)])
                     self.assertIn("deadline reached", logged.output[-1])
 
-    async def test_slow_start_is_cancelled_before_endpoint_and_never_retried(self):
-        cancelled = asyncio.Event()
+    async def test_stream_reads_completed_snapshot_without_waiting_for_refresh(self):
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), Event()
+        old, new, empty = HotwordSnapshot(chinese=("第一术语",)), HotwordSnapshot(english=("next",)), HotwordSnapshot()
+        first, second, third = ("合成确认正文" * 4 + str(i) for i in range(3))
+        snapshots = []
 
-        async def slow(_frames, _chunks):
-            try:
-                await asyncio.Future()
-            finally:
-                cancelled.set()
+        def select(replies):
+            if replies[-1] == first:
+                return old
+            if replies[-1] == second:
+                loop.call_soon_threadsafe(entered.set)
+                release.wait(3)
+                return new
+            return empty
 
-        async with _channel(slow, timeout=0.08) as (voice, frames, live, file, events):
-            frames.push(True, 3)
-            await _until(cancelled.is_set)
-            self.assertTrue(voice._input_active)
-            _finish(voice, frames)
-            self.assertFalse(_texts(events))
-            self.assertEqual(len(live.calls), 1)
+        async def recognize(frames, snapshot):
+            snapshots.append(snapshot)
+            await _read(frames, [])
+            return "合成热词话轮"
+
+        async with _channel(streaming_hotwords=recognize) as (voice, frames, live, file, events):
+            async def deliver(confirmed):
+                reply = _reply("synthetic", confirmed)
+                receipt = Receipt(reply.info.reply_id, DeliveryStatus.FULL, confirmed)
+                with patch.object(voice._output, "deliver", return_value=receipt):
+                    await voice.deliver(reply)
+
+            async def turn():
+                expected = len(_texts(events)) + 1
+                frames.push(True, 3)
+                _finish(voice, frames)
+                await _until(lambda: len(_texts(events)) == expected and not voice._input_active)
+
+            with patch("agent_companion.speech.voice_hotwords.select_hotwords", side_effect=select):
+                try:
+                    await turn()  # 没有快照
+                    await deliver(first)
+                    await _until(lambda: voice.hotword_snapshot is old)
+                    await deliver(second)
+                    await asyncio.wait_for(entered.wait(), 1)
+                    await turn()  # 刷新在后台阻塞，启动仍使用前一份
+                    self.assertIs(voice.hotword_snapshot, old)
+                    release.set()
+                    await _until(lambda: voice.hotword_snapshot is new)
+                    await turn()
+                    await deliver(third)
+                    await _until(lambda: voice.hotword_snapshot is empty)
+                    await turn()  # 空快照也走旧签名
+                finally:
+                    release.set()
+            self.assertEqual(snapshots, [old, new])
+            self.assertEqual(len(live.calls), 2)
             self.assertEqual(file.files, [])
+
+    async def test_slow_start_is_cancelled_before_endpoint_and_never_retried(self):
+        for enabled in (False, True):
+            with self.subTest(hotwords=enabled):
+                cancelled = asyncio.Event()
+                calls = []
+                snapshot = HotwordSnapshot(chinese=("测试词",))
+
+                async def slow(_frames, argument):
+                    calls.append(argument)
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        cancelled.set()
+
+                with patch.object(VoiceChannel, "hotword_snapshot", new_callable=PropertyMock, return_value=snapshot):
+                    async with _channel(slow, timeout=0.08, streaming_hotwords=slow if enabled else None) as channel:
+                        voice, frames, live, file, events = channel
+                        frames.push(True, 3)
+                        await _until(cancelled.is_set)
+                        self.assertTrue(voice._input_active)
+                        _finish(voice, frames)
+                        self.assertFalse(_texts(events))
+                        self.assertEqual(calls, [snapshot if enabled else []])
+                        self.assertEqual(len(live.calls), int(not enabled))
+                        self.assertEqual(file.files, [])
 
     async def test_late_cancellation_cleanup_does_not_deliver_or_consume_next_slot(self):
         eof = asyncio.Event()

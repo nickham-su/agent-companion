@@ -18,6 +18,7 @@ from agent_companion.speech.asr import AsrError, AudioFile
 from agent_companion.speech.bailian_asr import BailianASR
 from agent_companion.speech.bailian_tts import BailianTTS
 from agent_companion.speech.bailian_ws import ASR_MODEL, BailianConnection, _DirectConnect
+from agent_companion.speech.hotwords import HotwordSnapshot
 from agent_companion.speech.minimax import MiniMaxASR
 from agent_companion.speech.tts import TtsError
 
@@ -197,9 +198,15 @@ class BailianConnectionTests(unittest.IsolatedAsyncioTestCase):
                 minimax = MiniMaxASR(client, region="cn", timeout=1, max_audio_seconds=10)
                 self.assertIs(minimax.capabilities().file, minimax)
                 self.assertIsNone(minimax.capabilities().streaming)
+                self.assertIsNone(minimax.capabilities().streaming_hotwords)
             bailian = BailianASR(connection, timeout=1, max_audio_seconds=10)
             self.assertIs(bailian.capabilities().file, bailian)
             self.assertIs(bailian.capabilities().streaming, bailian)
+            self.assertTrue(callable(bailian.capabilities().streaming_hotwords))
+            singapore = BailianASR(BailianConnection("test-only", "workspace", "ap-southeast-1"),
+                                   timeout=1, max_audio_seconds=10)
+            self.assertIs(singapore.capabilities().streaming, singapore)
+            self.assertIsNone(singapore.capabilities().streaming_hotwords)
             with self.assertRaisesRegex(ValueError, "unsupported Bailian ASR model"):
                 BailianASR(connection, timeout=1, max_audio_seconds=10, model="unsupported")
 
@@ -239,6 +246,47 @@ class BailianASRTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(b"".join(chunks), data)
                 self.assertEqual(socket.actions(), ["run-task", "finish-task"])
                 self.assertEqual(socket.messages[-1]["header"]["task_id"], socket.task_id)
+
+    async def test_stream_hotwords_are_validated_only_for_the_current_request(self):
+        async def respond(socket, raw):
+            if not isinstance(raw, bytes) and socket.finish.is_set():
+                socket.sentence(1, "合成转写")
+                socket.event("task-finished")
+
+        adapter = self.asr()
+        with_hotwords = adapter.capabilities().streaming_hotwords
+        self.assertIsNotNone(with_hotwords)
+        pcm = b"\x01\x00"
+        mixed_at_limit = "甲" * 13 + " a"
+        ascii_at_limit = "alpha beta gamma delta epsilon zeta eta"
+        first = HotwordSnapshot(
+            chinese=(mixed_at_limit + "b", mixed_at_limit, "示例术语", "甲\u00a0乙"),
+            english=(ascii_at_limit + " theta", ascii_at_limit, "c++", "bad\tterm", "   ", "!?", " pad "),
+        )
+        cases = (
+            ("with_hotwords", "pcm", first, {mixed_at_limit: 3, "示例术语": 3, ascii_at_limit: 3, "c++": 3}),
+            ("file", "wav", None, None),
+            ("next_stream", "pcm", HotwordSnapshot(english=("next",)), {"next": 3}),
+            ("filtered_stream", "pcm", HotwordSnapshot(chinese=("甲" * 16,), english=("bad\nterm",)), None),
+            ("plain_stream", "pcm", None, None),
+        )
+        for case, audio_format, snapshot, words in cases:
+            with self.subTest(case=case):
+                socket = _Socket(on_send=respond)
+                async with _using_socket(socket):
+                    if audio_format == "wav":
+                        text = await adapter.transcribe(AudioFile(_wav()))
+                    elif snapshot is None:
+                        text = await adapter.transcribe_stream(_frames(pcm))
+                    else:
+                        text = await with_hotwords(_frames(pcm), snapshot)
+                self.assertEqual(text, "合成转写")
+                expected = {"format": audio_format, "sample_rate": 16_000, "intermediate_result_enabled": False}
+                if words is not None:
+                    expected["vocabulary"] = words
+                self.assertEqual(socket.messages[0]["payload"]["parameters"], expected)
+                self.assertEqual(socket.messages[0]["payload"]["input"], {})
+                self.assertEqual(socket.actions(), ["run-task", "finish-task"])
 
     async def test_incomplete_ogg_opus_rejected_before_dialing(self):
         head, tags, last = _opus_pages()

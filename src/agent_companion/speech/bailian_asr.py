@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import io
 import struct
+from typing import Any
 import wave
 
 from websockets.exceptions import InvalidStatus, WebSocketException
@@ -13,8 +14,10 @@ from websockets.exceptions import InvalidStatus, WebSocketException
 from ..config import require_asr_audio_seconds, require_seconds
 from .asr import MAX_AUDIO_BYTES, ASRCapabilities, AsrError, AsrPhase, AudioFile
 from .bailian_ws import ASR_MODEL, MAX_EVENTS, BailianConnection, InvalidEvent, SpeechTask, TaskFailed
+from .hotwords import HotwordSnapshot
 
 
+_HOTWORD_WEIGHT = 3
 _SAMPLE_RATE = 16_000
 _PACKET_BYTES = 3_200  # 16 kHz s16le 单声道的 100 ms；也是文件发送的单包上限。
 _MAX_TRANSCRIPT_CHARS = 65_536
@@ -242,7 +245,10 @@ class BailianASR:
         self._live_upload: _Upload | None = None
 
     def capabilities(self) -> ASRCapabilities:
-        return ASRCapabilities(file=self, streaming=self)
+        # 构造器已限定为支持即时热词的 ASR_MODEL。新加坡的子业务空间不支持热词，
+        # 现有配置不能区分主/子业务空间，因此只在北京启用，避免破坏原识别。
+        hotwords = self._transcribe_stream_with_hotwords if self._connection.region == "cn-beijing" else None
+        return ASRCapabilities(file=self, streaming=self, streaming_hotwords=hotwords)
 
     async def transcribe(self, file: AudioFile) -> str:
         clock = asyncio.get_running_loop().time
@@ -281,6 +287,23 @@ class BailianASR:
         return text
 
     async def transcribe_stream(self, frames: AsyncIterator[bytes]) -> str:
+        return await self._transcribe_stream(frames)
+
+    async def _transcribe_stream_with_hotwords(self, frames: AsyncIterator[bytes], snapshot: HotwordSnapshot) -> str:
+        vocabulary: dict[str, int] = {}
+        for term in (*snapshot.chinese, *snapshot.english):
+            if not term.isprintable() or term != term.strip() or not any(char.isalnum() for char in term):
+                continue
+            # 百炼按整条词的字符类型计数；混合词的字符上限包含空格。
+            within_limit = len(term.split(" ")) <= 7 if term.isascii() else len(term) <= 15
+            if within_limit:
+                vocabulary[term] = _HOTWORD_WEIGHT
+        if not vocabulary:
+            return await self.transcribe_stream(frames)
+        return await self._transcribe_stream(frames, vocabulary=vocabulary)
+
+    async def _transcribe_stream(self, frames: AsyncIterator[bytes], *,
+                                 vocabulary: dict[str, int] | None = None) -> str:
         previous = self._live_upload
         # 已退出的旧发送者不再占槽，即使它的完成回调还排在事件循环中。
         if previous is not None and not (
@@ -289,7 +312,7 @@ class BailianASR:
             raise AsrError("asr_busy")
         upload = self._live_upload = _Upload.new()
         try:
-            return self._required_text(await self._transcribe(frames, "pcm", upload))
+            return self._required_text(await self._transcribe(frames, "pcm", upload, vocabulary=vocabulary))
         finally:
             if upload.sender is not None and not upload.sender.done():
                 # 连接已经释放；输入若吞掉取消，仍占用唯一的实时槽，不能累积孤儿。
@@ -303,15 +326,19 @@ class BailianASR:
         if current is not None and current.sender is sender:
             self._live_upload = None
 
-    async def _transcribe(self, frames: AsyncIterator[bytes], audio_format: str, upload: _Upload) -> str:
+    async def _transcribe(self, frames: AsyncIterator[bytes], audio_format: str, upload: _Upload, *,
+                          vocabulary: dict[str, int] | None = None) -> str:
         with _asr_errors("connect"):
             async with self._connection._open(self._timeout) as socket:
                 task = SpeechTask(socket)
                 with _asr_errors("start"):
-                    await task.start("asr", "recognition", self._model, {
+                    parameters: dict[str, Any] = {
                         "format": audio_format, "sample_rate": _SAMPLE_RATE,
                         "intermediate_result_enabled": False,
-                    }, self._timeout)
+                    }
+                    if vocabulary:
+                        parameters["vocabulary"] = vocabulary
+                    await task.start("asr", "recognition", self._model, parameters, self._timeout)
                 return await self._exchange(task, frames, audio_format, upload)
 
     async def _exchange(self, task: SpeechTask, frames: AsyncIterator[bytes], audio_format: str,
