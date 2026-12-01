@@ -9,7 +9,7 @@ from agent_companion.app import running_agent
 from agent_companion.config import Settings
 from agent_companion.protocol import (DeliveryStatus, Message, MessageDelivery, Receipt,
                                       TextDelta, ToolCall, ToolReady)
-from agent_companion.runtime.silent_end import SILENT_END_TOOL_NAME
+from agent_companion.runtime.end_run import END_RUN_TOOL_NAME
 from agent_companion.runtime.subtasks import DELEGATE_TOOL_NAME, demo_roles
 from agent_companion.runtime.timers import CANCEL_TIMER_TOOL_NAME, SET_TIMER_TOOL_NAME, Timers
 from agent_companion.runtime.tools import ToolContext, Tools
@@ -330,16 +330,16 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
                 self.clock.advance(100)
                 self.assertEqual(len(model.requests), 4)
 
-    async def test_silent_end_settles_timer_and_allows_later_wakeup(self):
+    async def test_end_run_settles_timer_and_allows_later_wakeup(self):
         def answer(step, messages):
             if step == 1:
-                return (ToolReady(ToolCall("silent", SILENT_END_TOOL_NAME, "{}")),
+                return (ToolReady(ToolCall("finish", END_RUN_TOOL_NAME, "{}")),
                         ToolReady(ToolCall("register", SET_TIMER_TOOL_NAME, '{"interval_seconds":30}')))
             self.assertEqual(_event(messages[-1])["timer_id"], registered["timer_id"])
-            return (TextDelta("定时器已唤醒新一轮"),)
+            return (TextDelta("定时器已唤醒新一轮"), ToolReady(ToolCall("finish-wake", END_RUN_TOOL_NAME, "{}")))
 
         roles = demo_roles()
-        roles["main"] = replace(roles["main"], tools=(SET_TIMER_TOOL_NAME, SILENT_END_TOOL_NAME))
+        roles["main"] = replace(roles["main"], tools=(SET_TIMER_TOOL_NAME, END_RUN_TOOL_NAME))
         model, channel = _Model(answer), _Channel()
         with closing(History(":memory:")) as history:
             async with running_agent(Settings(), history, model, channel, session_id="main", roles=roles) as (runtime, _):

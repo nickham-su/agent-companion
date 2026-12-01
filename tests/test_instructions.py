@@ -91,17 +91,36 @@ class RoleFileTests(_RoleFiles, unittest.TestCase):
                 self.write_role("main", "主角色", singleton=setting)
                 self.assert_config_error("singleton 仅适用于子角色", name="agents/main.md")
 
-    def test_silent_end_requires_each_role_to_opt_in(self):
+    def test_end_run_requires_each_role_to_opt_in(self):
         self.write_role("main", "主角色")
-        self.write_role("review", "子角色", tools=("silent_end",), description="审阅")
+        self.write_role("review", "子角色", tools=("end_run",), description="审阅")
         roles = load_roles(self.workdir)
         self.assertEqual(roles["main"].tools, ())
-        self.assertEqual(roles["review"].tools, ("silent_end",))
+        self.assertEqual(roles["review"].tools, ("end_run",))
 
-        self.write_role("main", "主角色", tools=("silent_end",))
+        self.write_role("main", "主角色", tools=("end_run",))
         self.write_role("review", "子角色", description="审阅")
         roles = load_roles(self.workdir)
-        self.assertEqual((roles["main"].tools, roles["review"].tools), (("silent_end",), ()))
+        self.assertEqual((roles["main"].tools, roles["review"].tools), (("end_run",), ()))
+
+    def test_removed_end_tool_stops_startup_before_database_and_network(self):
+        settings = Settings(feishu=FeishuSettings(), log_level="CRITICAL")
+        for role in ("main", "review"):
+            with self.subTest(role=role):
+                self.write_role("main", "主角色")
+                self.write_role(role, "旧角色", tools=("silent_end",), description="旧配置")
+                with (patch("sys.argv", ["agent-companion", "--run"]),
+                      patch("sys.stderr", new_callable=StringIO) as stderr,
+                      patch("agent_companion.__main__.load_settings", return_value=settings),
+                      patch("agent_companion.__main__.Path.cwd", return_value=self.workdir),
+                      patch("agent_companion.app.History") as history,
+                      patch("agent_companion.app.FeishuDiscovery") as network):
+                    self.assertEqual(main(), 1)
+                history.assert_not_called()
+                network.assert_not_called()
+                self.assertIn(f"agents/{role}.md", stderr.getvalue())
+                self.assertIn("tools 包含未知工具名", stderr.getvalue())
+
     def test_application_entry_points_require_keyword_roles(self):
         for entry in (prepare_private_feishu, run_feishu, running_agent):
             with self.subTest(entry=entry.__name__):

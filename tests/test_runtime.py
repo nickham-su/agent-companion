@@ -13,8 +13,8 @@ from agent_companion.protocol import (AssistantPartsReady, DeliveryStatus, Messa
                                       ReplyDelivery, Text, TextDelta, ToolCall,
                                       ToolReady, ToolSpec)
 from agent_companion.runtime.context import PreparedContext
+from agent_companion.runtime.end_run import END_RUN_TOOL, END_RUN_TOOL_NAME
 from agent_companion.runtime.engine import Runtime
-from agent_companion.runtime.silent_end import SILENT_END_TOOL, SILENT_END_TOOL_NAME
 from agent_companion.runtime.tools import Tool, Tools
 from agent_companion.session_scheduler import SessionScheduler
 from agent_companion.storage.sqlite import History, Summary
@@ -23,7 +23,7 @@ from test_message_support import PNG_BYTES, assistant_message, image_workspace, 
 
 SPEC = ToolSpec("test", "模拟工具", {"type": "object", "properties": {}})
 CALL = ToolCall("call-1", "test", "{}")
-SILENT_END_CALL = ToolCall("silent", SILENT_END_TOOL_NAME, "{}")
+END_RUN_CALL = ToolCall("finish", END_RUN_TOOL_NAME, "{}")
 
 
 class ScriptModel:
@@ -69,7 +69,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(runtime.wait_idle(), 2)
         self.assertIsNone(runtime.last_failure)
 
-    async def test_silent_end_settles_batch_at_round_limit_and_leaves_input_for_new_run(self):
+    async def test_end_run_settles_batch_at_round_limit_and_leaves_input_for_new_run(self):
         started, release = asyncio.Event(), asyncio.Event()
         executed = []
 
@@ -79,15 +79,15 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return '{"error":"not_active"}'
 
-        again = replace(SILENT_END_CALL, id="silent-again")
-        model = ScriptModel(events(ToolReady(SILENT_END_CALL), ToolReady(CALL), ToolReady(again)),
-                            events(TextDelta("下一轮正文")))
+        again = replace(END_RUN_CALL, id="finish-again")
+        model = ScriptModel(events(ToolReady(END_RUN_CALL), ToolReady(CALL), ToolReady(again)),
+                            events(TextDelta("下一轮正文"), ToolReady(END_RUN_CALL)))
         channel = Channel()
-        runtime, history = self.setup_runtime(model, channel, tools=Tools([SILENT_END_TOOL, Tool(SPEC, tool)]),
+        runtime, history = self.setup_runtime(model, channel, tools=Tools([END_RUN_TOOL, Tool(SPEC, tool)]),
                                               settings=RuntimeSettings(max_tool_rounds=1))
         runtime.submit_messages([MessageDelivery(Message("user", "首轮输入"), "trigger")])
         await asyncio.wait_for(started.wait(), 2)
-        self.assertEqual(channel.replies, [])
+        self.assertEqual((len(model.requests), channel.replies), (1, []))
         runtime.submit_messages([MessageDelivery(Message("user", "排队输入"), "trigger")])
         release.set()
         await self.idle(runtime)
@@ -100,10 +100,10 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         first_input, settled, queued_input = model.requests[1][0]
         self.assertEqual([first_input.content, queued_input.content], ["首轮输入", "排队输入"])
         self.assertEqual([(call.id, json.loads(call.result)) for call in settled.tool_calls],
-                         [(SILENT_END_CALL.id, {"status": "accepted"}), (CALL.id, {"error": "not_active"}),
+                         [(END_RUN_CALL.id, {"status": "accepted"}), (CALL.id, {"error": "not_active"}),
                           (again.id, {"status": "accepted"})])
 
-    async def test_silent_end_with_only_whitespace_never_selects_delivery(self):
+    async def test_end_run_with_only_whitespace_never_selects_delivery(self):
         class VoicePossible(Channel):
             selections = 0
 
@@ -112,9 +112,9 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                 reply.select_voice_delivery()
                 return ReplyDelivery(self.deliver)
 
-        model = ScriptModel(events(TextDelta(" \t"), ToolReady(SILENT_END_CALL), TextDelta("\n\u3000")))
+        model = ScriptModel(events(TextDelta(" \t"), ToolReady(END_RUN_CALL), TextDelta("\n\u3000")))
         channel = VoicePossible()
-        runtime, history = self.setup_runtime(model, channel, tools=Tools([SILENT_END_TOOL]))
+        runtime, history = self.setup_runtime(model, channel, tools=Tools([END_RUN_TOOL]))
         runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
         await self.idle(runtime)
 
@@ -125,18 +125,18 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settled.message.content, "")
         self.assertEqual(json.loads(settled.message.tool_calls[0].result), {"status": "accepted"})
 
-    async def test_whitespace_only_delivery_depends_on_silent_end_permission(self):
+    async def test_whitespace_only_delivery_depends_on_end_run_permission(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
-                model = ScriptModel(events(TextDelta(" \n")))
+                model = ScriptModel(events(TextDelta(" \n")), events(ToolReady(END_RUN_CALL)))
                 channel = Channel()
-                tools = Tools([SILENT_END_TOOL] if enabled else [])
+                tools = Tools([END_RUN_TOOL] if enabled else [])
                 runtime, history = self.setup_runtime(model, channel, tools=tools)
                 runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
                 await self.idle(runtime)
                 self.assertEqual([text for _, text in channel.replies], [] if enabled else [" \n"])
-                outcome, = history.outcomes("main")
-                self.assertEqual(outcome.delivery_status, None if enabled else DeliveryStatus.FULL)
+                self.assertEqual(len(model.requests), 2 if enabled else 1)
+                self.assertEqual(history.outcomes("main")[0].delivery_status, None if enabled else DeliveryStatus.FULL)
 
     async def test_whitespace_prefix_streams_with_first_visible_text_and_keeps_voice_progress(self):
         handoffs = []
@@ -157,7 +157,7 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                 return Receipt(reply.info.reply_id, DeliveryStatus.FULL, first + rest)
 
         async def stream():
-            yield ToolReady(SILENT_END_CALL)
+            yield ToolReady(END_RUN_CALL)
             yield TextDelta("\n")
             yield TextDelta("\t")
             self.assertEqual(handoffs, [])
@@ -168,19 +168,18 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
 
         model = ScriptModel(stream)
         channel = Voice()
-        runtime, history = self.setup_runtime(model, channel, tools=Tools([SILENT_END_TOOL]))
+        runtime, history = self.setup_runtime(model, channel, tools=Tools([END_RUN_TOOL]))
         runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
         await self.idle(runtime)
 
         self.assertEqual([text for _, text in channel.replies], [full_text])
         _, settled = history.read_after("main")
         self.assertEqual(settled.message.content, full_text)
-        self.assertEqual(json.loads(settled.message.tool_calls[0].result),
-                         {"status": "ignored", "reason": "text_present"})
+        self.assertEqual(json.loads(settled.message.tool_calls[0].result), {"status": "accepted"})
 
-    async def test_text_wins_in_either_frame_order_without_buffering_or_follow_up(self):
-        for silent_first in (True, False):
-            with self.subTest(silent_first=silent_first):
+    async def test_text_and_end_run_settle_in_either_frame_order_without_buffering_or_follow_up(self):
+        for end_first in (True, False):
+            with self.subTest(end_first=end_first):
                 streamed = asyncio.Event()
 
                 class ObservingChannel:
@@ -189,49 +188,109 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                         async for chunk in reply:
                             self.text += chunk
                             streamed.set()
-                        return Receipt(reply.info.reply_id, DeliveryStatus.ZERO)
+                        return Receipt(reply.info.reply_id, DeliveryStatus.FULL, self.text)
 
                 async def stream():
-                    if silent_first:
-                        yield ToolReady(SILENT_END_CALL)
+                    if end_first:
+                        yield ToolReady(END_RUN_CALL)
                     yield TextDelta("流式正文")
                     await asyncio.wait_for(streamed.wait(), 1)
-                    if not silent_first:
-                        yield ToolReady(SILENT_END_CALL)
+                    if not end_first:
+                        yield ToolReady(END_RUN_CALL)
 
                 channel = ObservingChannel()
                 model = ScriptModel(stream)
-                runtime, history = self.setup_runtime(model, channel, tools=Tools([SILENT_END_TOOL]))
+                runtime, history = self.setup_runtime(model, channel, tools=Tools([END_RUN_TOOL]))
                 runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
                 await self.idle(runtime)
                 self.assertEqual(channel.text, "流式正文")
                 self.assertEqual(len(model.requests), 1)
-                self.assertEqual(history.outcomes("main")[0].delivery_status, DeliveryStatus.ZERO)
-                settled, = tool_calls(row.message for row in history.read_after("main"))
-                self.assertEqual(json.loads(settled.result), {"status": "ignored", "reason": "text_present"})
+                self.assertEqual(history.outcomes("main")[0].delivery_status, DeliveryStatus.FULL)
+                _, settled = history.read_after("main")
+                self.assertEqual(settled.message.content, "流式正文")
+                self.assertEqual(json.loads(settled.message.tool_calls[0].result), {"status": "accepted"})
 
-    async def test_ignored_silent_end_preserves_other_tool_follow_up(self):
+    async def test_text_empty_and_tools_continue_same_run_until_end_run(self):
         async def tool(args, context):
             return "普通工具结果"
 
-        model = ScriptModel(events(ToolReady(SILENT_END_CALL), TextDelta("实时正文"), ToolReady(CALL)),
-                            events(TextDelta("续轮正文")))
+        model = ScriptModel(events(TextDelta("进度正文")), events(), events(ToolReady(CALL)), events(),
+                            events(TextDelta("最终正文"), ToolReady(END_RUN_CALL)))
         channel = Channel()
-        runtime, history = self.setup_runtime(model, channel, tools=Tools([SILENT_END_TOOL, Tool(SPEC, tool)]))
+        runtime, history = self.setup_runtime(model, channel, tools=Tools([END_RUN_TOOL, Tool(SPEC, tool)]))
         runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
         await self.idle(runtime)
-        self.assertEqual([text for _, text in channel.replies], ["实时正文", "续轮正文"])
+        self.assertEqual([text for _, text in channel.replies], ["进度正文", "最终正文"])
+        self.assertEqual(len(model.requests), 5)
         self.assertEqual(len({outcome.run_id for outcome in history.outcomes("main")}), 1)
-        ignored, ordinary = model.requests[1][0][-1].tool_calls
-        self.assertEqual(json.loads(ignored.result), {"status": "ignored", "reason": "text_present"})
-        self.assertEqual(ordinary.result, "普通工具结果")
+        _, first_empty, _, second_empty, _ = history.outcomes("main")
+        self.assertIsNone(first_empty.assistant_message_id)
+        self.assertIsNone(second_empty.assistant_message_id)
+        messages = [messages for messages, _, _ in model.requests]
+        self.assertEqual(messages[0], [Message("user", "输入")])
+        self.assertEqual(messages[1], [*messages[0], Message("assistant", "进度正文")])
+        self.assertEqual(messages[2], messages[1])
+        self.assertEqual(messages[3], [*messages[2], assistant_message("", (replace(CALL, result="普通工具结果"),))])
+        self.assertEqual(messages[4], messages[3])
 
-    async def test_invalid_or_unregistered_silent_end_does_not_end_run(self):
-        for tools, arguments, error in (([], "{}", "unknown_tool"), ([SILENT_END_TOOL], "[]", "invalid_arguments"),
-                                        ([SILENT_END_TOOL], '{"extra":null}', "invalid_arguments")):
+    async def test_unconfirmed_text_not_replayed_in_explicit_continuation(self):
+        model = ScriptModel(events(TextDelta("未送达正文")), events(ToolReady(END_RUN_CALL)))
+        channel = Channel(lambda info, text: Receipt(info.reply_id, DeliveryStatus.ZERO))
+        runtime, history = self.setup_runtime(model, channel, tools=Tools([END_RUN_TOOL]))
+        runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
+        await self.idle(runtime)
+        first, second = history.outcomes("main")
+        self.assertEqual(first.run_id, second.run_id)
+        self.assertEqual(model.requests[1][0], model.requests[0][0])
+
+    async def test_explicit_mode_still_obeys_round_limit(self):
+        model = ScriptModel(events(TextDelta("进度正文")), events())
+        channel = Channel()
+        runtime, history = self.setup_runtime(model, channel, tools=Tools([END_RUN_TOOL]),
+                                              settings=RuntimeSettings(max_tool_rounds=2))
+        runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
+        await asyncio.wait_for(runtime.wait_idle(), 2)
+        self.assertEqual(runtime.last_failure, "tool_round_limit")
+        first, second = history.outcomes("main")
+        self.assertEqual(first.run_id, second.run_id)
+        self.assertEqual([text for _, text in channel.replies], ["进度正文"])
+
+    async def test_incomplete_voice_never_continues_explicit_mode(self):
+        class Voice(Channel):
+            async def deliver(self, reply):
+                reply.select_voice_delivery()
+                async for _ in reply:
+                    pass
+                return Receipt(reply.info.reply_id, DeliveryStatus.PARTIAL, "已播")
+
+        for calls_end in (False, True):
+            with self.subTest(calls_end=calls_end):
+                frames = [TextDelta("已播未播")]
+                if calls_end:
+                    frames.append(ToolReady(END_RUN_CALL))
+                model = ScriptModel(events(*frames))
+                runtime, history = self.setup_runtime(model, Voice(), tools=Tools([END_RUN_TOOL]))
+                runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
+                await asyncio.wait_for(runtime.wait_idle(), 2)
+                self.assertEqual(runtime.last_failure, "voice_delivery_incomplete")
+                self.assertEqual(len(model.requests), 1)
+                outcome, = history.outcomes("main")
+                self.assertEqual((outcome.model_status, outcome.delivery_status), ("complete", DeliveryStatus.PARTIAL))
+                _, settled = history.read_after("main")
+                self.assertEqual(settled.message.content, "已播")
+                if calls_end:
+                    result = json.loads(settled.message.tool_calls[0].result)
+                    self.assertEqual(result, {"status": "ignored", "reason": "model_incomplete"})
+
+    async def test_invalid_or_unregistered_end_run_does_not_end_run(self):
+        for tools, arguments, error in (([], "{}", "unknown_tool"), ([END_RUN_TOOL], "[]", "invalid_arguments"),
+                                        ([END_RUN_TOOL], '{"extra":null}', "invalid_arguments")):
             with self.subTest(arguments=arguments, error=error):
-                call = replace(SILENT_END_CALL, arguments=arguments)
-                model = ScriptModel(events(ToolReady(call)), events(TextDelta("正常后续")))
+                call = replace(END_RUN_CALL, arguments=arguments)
+                follow_up = [TextDelta("正常后续")]
+                if tools:
+                    follow_up.append(ToolReady(replace(END_RUN_CALL, id="valid-end")))
+                model = ScriptModel(events(ToolReady(call)), events(*follow_up))
                 channel = Channel()
                 runtime, _ = self.setup_runtime(model, channel, tools=Tools(tools))
                 runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
@@ -240,13 +299,13 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                 settled, = model.requests[1][0][-1].tool_calls
                 self.assertEqual(json.loads(settled.result), {"error": error})
 
-    async def test_silent_end_does_not_hide_model_failure(self):
+    async def test_end_run_does_not_hide_model_failure(self):
         async def broken_stream():
-            yield ToolReady(SILENT_END_CALL)
+            yield ToolReady(END_RUN_CALL)
             raise ModelError("truncated_stream")
 
         model = ScriptModel(broken_stream)
-        runtime, history = self.setup_runtime(model, Channel(), tools=Tools([SILENT_END_TOOL]))
+        runtime, history = self.setup_runtime(model, Channel(), tools=Tools([END_RUN_TOOL]))
         runtime.submit_messages([MessageDelivery(Message("user", "输入"), "trigger")])
         await asyncio.wait_for(runtime.wait_idle(), 2)
         self.assertEqual(runtime.last_failure, "model_failed")
@@ -254,13 +313,13 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         settled, = tool_calls(row.message for row in history.read_after("main"))
         self.assertEqual(json.loads(settled.result), {"status": "ignored", "reason": "model_incomplete"})
 
-    async def test_silent_end_does_not_hide_a_batch_result_write_failure(self):
+    async def test_end_run_does_not_hide_a_batch_result_write_failure(self):
         async def tool(args, context):
             return "写入失败的工具结果"
 
-        model = ScriptModel(events(ToolReady(SILENT_END_CALL), ToolReady(CALL)))
+        model = ScriptModel(events(ToolReady(END_RUN_CALL), ToolReady(CALL)))
         channel = Channel()
-        runtime, history = self.setup_runtime(model, channel, tools=Tools([SILENT_END_TOOL, Tool(SPEC, tool)]))
+        runtime, history = self.setup_runtime(model, channel, tools=Tools([END_RUN_TOOL, Tool(SPEC, tool)]))
         persist = history.record_tool_result
 
         def fail_one_result(session_id, reply_id, call_id, result):
@@ -299,6 +358,20 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([message.kind for message in second], ["compaction_summary", "assistant"])
         self.assertEqual([row.message.kind for row in history.tail("main", 10)],
                          ["user", "assistant", "assistant"])
+
+    async def test_summary_only_trigger_with_empty_reply_can_continue(self):
+        model = ScriptModel(events(), events(ToolReady(END_RUN_CALL)))
+        runtime, history = self.setup_runtime(model, Channel(), tools=Tools([END_RUN_TOOL]))
+        (old_id,) = history.append("main", [Message("user", "已压缩的输入")])
+        history.save_summary("main", Summary(old_id, "合成摘要"))
+        runtime.trigger_run()
+        await self.idle(runtime)
+        first, second = history.outcomes("main")
+        self.assertEqual(first.run_id, second.run_id)
+        self.assertIsNone(first.assistant_message_id)
+        self.assertEqual(len(model.requests), 2)
+        self.assertEqual([messages for messages, _, _ in model.requests],
+                         [[Message("compaction_summary", "合成摘要")]] * 2)
 
     async def test_real_pending_input_replaces_or_prevents_trigger(self):
         for before_trigger in (False, True):
@@ -595,8 +668,8 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(model.requests), 2)
 
     async def test_voice_transcript_preempts_before_first_frame(self):
-        for racing_tool_frame in (False, True):
-            with self.subTest(racing_tool_frame=racing_tool_frame):
+        for racing_tool_frame, explicit_end in ((False, False), (True, False), (True, True)):
+            with self.subTest(racing_tool_frame=racing_tool_frame, explicit_end=explicit_end):
                 requested, release_frame = asyncio.Event(), asyncio.Event()
                 first, second = (MessageDelivery(Message("user", text), "trigger", voice_transcript=True)
                                  for text in ("第一段话", "还有"))
@@ -612,9 +685,19 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                     executed.append(context.call_id)
                     return "旧工具结果"
 
-                model = ScriptModel(old_reply, events(TextDelta("合并后的回复")))
-                channel = Channel()
-                runtime, history = self.setup_runtime(model, channel, tools=Tools([Tool(SPEC, tool)]))
+                frames = [TextDelta("合并后的回复")]
+                tools = [Tool(SPEC, tool)]
+                settled = Message("assistant", "合并后的回复")
+                if explicit_end:
+                    tools.append(END_RUN_TOOL)
+                    frames.append(ToolReady(END_RUN_CALL))
+                    settled = assistant_message("合并后的回复", (replace(END_RUN_CALL, result='{"status":"accepted"}'),))
+                model, channel = ScriptModel(old_reply, events(*frames)), Channel()
+                history = History(":memory:")
+                self.addCleanup(history.close)
+                agent = history.ensure_main_agent("main")
+                runtime = Runtime(agent.session_id, history, model, channel, tools=Tools(tools), agent=agent)
+                self.addAsyncCleanup(runtime.close)
                 scheduler = SessionScheduler()
                 scheduler.bind(runtime.submit_messages)
 
@@ -636,9 +719,16 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([text for _, text in channel.replies], ["合并后的回复"])
                 self.assertEqual([request[0] for request in model.requests],
                                  [[first.message], [first.message, second.message]])
-                self.assertEqual(history.outcomes("main")[0].model_status, "model_interrupted")
+                interrupted, resumed = history.outcomes("main")
+                self.assertEqual(interrupted.model_status, "model_interrupted")
+                self.assertNotEqual(interrupted.run_id, resumed.run_id)
+                old_run = history.agent_run(interrupted.run_id)
+                expected = ("failed", "model_interrupted") if explicit_end else ("completed", None)
+                self.assertEqual((old_run.status, old_run.error), expected)
+                new_run = history.agent_run(resumed.run_id)
+                self.assertEqual((new_run.status, new_run.result, new_run.error), ("completed", "合并后的回复", None))
                 self.assertEqual([row.message for row in history.read_after("main")],
-                                 [first.message, second.message, Message("assistant", "合并后的回复")])
+                                 [first.message, second.message, settled])
 
     async def test_voice_restart_includes_transcript_arriving_during_write_lock_retry(self):
         for via_receipt in (False, True):

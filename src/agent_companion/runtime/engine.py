@@ -23,8 +23,8 @@ from ..storage.sqlite import Agent, History, ReplyOutcome, RetryableInputWrite, 
 from ..workspace import Workspace
 from .compaction import Compactions
 from .context import Context, PreparedContext, RunStart
+from .end_run import END_RUN_ACCEPTED, END_RUN_TOOL_NAME
 from .model_deadline import ModelDeadline, model_deadline_at
-from .silent_end import SILENT_END_ACCEPTED, SILENT_END_TOOL_NAME
 from .speaker_tools import SPEAKER_MUTATION_TOOLS, STATUS as SPEAKER_STATUS
 from .sqlite_access import SQLiteAccess
 from .tools import TOOL_CANCELLED, ToolContext, Tools
@@ -86,9 +86,11 @@ class _ToolResultWriteFailed(Exception):
 @dataclass(frozen=True, slots=True)
 class _ReplyResult:
     model_status: str
-    tool_group_id: int | None = None
+    continue_run: bool = False
+    history_anchor: int | None = None
     text: str | None = None
     silent: bool = False
+    voice_incomplete: bool = False
     next_voice_opening: VoiceOpening | None = None
 
 
@@ -130,6 +132,7 @@ class Runtime:
         self._delivery_idle_timeout = delivery_idle_timeout
         self._workspace = workspace
         self._tools = tools if tools is not None else Tools()
+        self._explicit_end = any(spec.name == END_RUN_TOOL_NAME for spec in self._tools.specs)
         self._settings = settings if settings is not None else RuntimeSettings()
         self._thinking = thinking
         self._instructions = instructions
@@ -490,15 +493,18 @@ class Runtime:
                 run_id, prepared, can_dispatch=can_dispatch_first if index == 0 else None,
                 fresh_inputs=fresh_inputs, voice_opening=voice_opening)
             if result.model_status != "complete":
-                if result.model_status != "model_interrupted" or self._reply_to_parent is not None:
+                if (result.model_status != "model_interrupted" or self._reply_to_parent is not None
+                        or self._explicit_end):
                     self.last_failure = result.model_status
                 return None
-            if result.silent:
-                return _RunResult(silent=True)
-            if result.tool_group_id is None:
-                return _RunResult(text=result.text)
-            # 用结算后仍指向整批调用及结果的同一个消息 ID，而不是后来入队的用户输入。
-            protected_from = result.tool_group_id
+            if self._explicit_end and result.voice_incomplete:
+                self.last_failure = "voice_delivery_incomplete"
+                return None
+            if not result.continue_run:
+                return _RunResult(text=None if result.silent else result.text, silent=result.silent)
+            # 保护新入库的正文或整批调用结果；没有可回放的新行时保留上一轮的保护线。
+            if result.history_anchor is not None:
+                protected_from = result.history_anchor
             # 声明只绑定紧邻的后继请求，不追挂本请求已输出的正文，也不跨 Run。
             voice_opening = result.next_voice_opening
             if index + 1 == self._settings.max_tool_rounds:
@@ -563,9 +569,8 @@ class Runtime:
         accepted_calls: dict[str, ToolCall] = {}
         scheduled: dict[str, asyncio.Task[bool]] = {}
         # 仅通过授权及参数验证的控制调用等待请求终态；普通工具和正文仍实时处理。
-        silent_end_decision: asyncio.Future[Literal["text_present", "model_incomplete"] | None] = loop.create_future()
-        silent_end_requested = False
-        ignored_silent_ends: set[str] = set()
+        end_run_allowed: asyncio.Future[bool] = loop.create_future()
+        settled_end_runs: set[str] = set()
         ownership = ExitStack()
         owns_reply = False
 
@@ -583,8 +588,7 @@ class Runtime:
         idle_timeout = self._delivery_idle_timeout
         reply = ReplyStream(info, validate_progress=is_generated_prefix if self._channel is not None else None)
         channel = self._channel
-        hold_blank_prefix = channel is not None and any(
-            spec.name == SILENT_END_TOOL_NAME for spec in self._tools.specs)
+        hold_blank_prefix = channel is not None and self._explicit_end
         selected: ReplyDelivery | None = None
         delivery_started: asyncio.Future[None] = loop.create_future()
 
@@ -639,7 +643,6 @@ class Runtime:
             return accept_model_events and not (self._closed or superseded.done() or voice_interrupted())
 
         async def run_tool(call: ToolCall, context: ToolContext) -> bool:
-            nonlocal silent_end_requested
             try:
                 if superseded.done():
                     result = TOOL_CANCELLED  # 调用已记录，处理器尚未开始。
@@ -651,13 +654,9 @@ class Runtime:
                     raise  # 未返回结果的工具维持原有取消行为。
                 result = TOOL_CANCELLED
 
-            if call.name == SILENT_END_TOOL_NAME and result == SILENT_END_ACCEPTED:
-                ignored_reason = await silent_end_decision
-                if ignored_reason is None:
-                    silent_end_requested = True
-                else:
-                    result = f'{{"status":"ignored","reason":"{ignored_reason}"}}'
-                    ignored_silent_ends.add(call.id)
+            is_end_run = call.name == END_RUN_TOOL_NAME and result == END_RUN_ACCEPTED
+            if is_end_run and not await end_run_allowed:
+                result = '{"status":"ignored","reason":"model_incomplete"}'
 
             def persist_result() -> None:
                 self.history.record_tool_result(self.session_id, info.reply_id, call.id, result)
@@ -675,6 +674,8 @@ class Runtime:
                 _LOG.error("tool result write failed; reply=%s error_type=%s sqlite_code=%s",
                            info.reply_id, type(exc).__name__, getattr(exc, "sqlite_errorcode", None))
                 return False
+            if is_end_run and result == END_RUN_ACCEPTED:
+                settled_end_runs.add(call.id)
             return True
 
         def disarm_model_deadlines() -> None:
@@ -1056,10 +1057,11 @@ class Runtime:
             if selected is not None and selected.require_complete_model and model_status != "complete":
                 # 不把收齐了一段不完整模型输出记成用户已收到的正文。
                 receipt = None
-            if (voice_opening is not None and model_status == "complete" and not scheduled
-                    and reply.voice_delivery and receipt is not None
-                    and receipt.status == DeliveryStatus.FULL and receipt.confirmed.strip()):
-                voice_opening.confirm()
+            played_opening = (voice_opening if model_status == "complete" and reply.voice_delivery
+                              and receipt is not None and receipt.status == DeliveryStatus.FULL
+                              and receipt.confirmed.strip() else None)
+            if played_opening is not None and not scheduled:
+                played_opening.confirm()
             voice_incomplete = (reply.voice_delivery and receipt is not None
                                 and receipt.status != DeliveryStatus.FULL)
             if model_status == "model_cancelled" and voice_interrupted():
@@ -1069,13 +1071,8 @@ class Runtime:
                 # 两种语音打断都保留原运行中尚未被压缩的输入边界。
                 covered = prepared.summary.covers_through if prepared.summary else 0
                 self._restart_from = max(covered + 1, min(prepared.run_start.message_id, prepared.protected_from))
-            # 以本次请求生成的正文为准，不以投递回执判断；等待请求终态消除帧顺序差异。
-            if generated.strip():
-                silent_end_decision.set_result("text_present")
-            elif model_status != "complete" or voice_incomplete:
-                silent_end_decision.set_result("model_incomplete")
-            else:
-                silent_end_decision.set_result(None)
+            round_complete = model_status == "complete" and not voice_incomplete
+            end_run_allowed.set_result(round_complete)
 
             # 内部会话不经过用户投递，只保留完整模型正文。
             generated_text = generated if not has_user_channel and model_status == "complete" else ""
@@ -1109,6 +1106,9 @@ class Runtime:
             except Exception:
                 reply_write_failed()
                 raise
+            # 只有成功结算的结束调用不妨碍开场确认；同批失败或其他工具仍阻止确认。
+            if played_opening is not None and settled_end_runs and scheduled.keys() == settled_end_runs:
+                played_opening.confirm()
             _LOG.debug("reply committed; reply=%s receipt=%s confirmed_chars=%d tool_results=%d elapsed_ms=%.0f",
                        info.reply_id, receipt.status if receipt else None, len(confirmed_text), sum(written) + len(results),
                        (loop.time() - info.started_at) * 1000)
@@ -1121,12 +1121,14 @@ class Runtime:
                 _LOG.warning("background reply could not be queued; reply=%s", info.reply_id)
             if not all(written):
                 raise _ToolResultWriteFailed
-            needs_follow_up = any(call_id not in ignored_silent_ends for call_id in scheduled)
-            tool_group_id = ids[0] if needs_follow_up and not voice_incomplete else None
             if model_status == "complete" and scheduled and (active := self._active_run) is not None:
                 self._active_run = replace(active, completed_tool_rounds=active.completed_tool_rounds + 1)
-            return _ReplyResult(model_status, tool_group_id, generated_text or confirmed_text or None,
-                                silent=silent_end_requested, next_voice_opening=declared_opening)
+            ended = bool(settled_end_runs)
+            continue_run = round_complete and not ended and (self._explicit_end or bool(scheduled))
+            return _ReplyResult(model_status, continue_run=continue_run, history_anchor=ids[0] if parts else None,
+                                text=generated_text or confirmed_text or None,
+                                silent=ended and not generated.strip(), voice_incomplete=voice_incomplete,
+                                next_voice_opening=declared_opening)
         finally:
             # 异常退出时先撤销工具（含还在等锁的调用），再等待可能延迟的模型收尾。
             for task in scheduled.values():

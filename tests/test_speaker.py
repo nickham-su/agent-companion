@@ -28,6 +28,7 @@ from agent_companion.models.deepseek import DeepSeek
 from agent_companion.protocol import (ChannelUser, DeliveryStatus, Message, MessageDelivery, Text, TextDelta,
                                       TextSendResult, ToolCall, ToolReady)
 from agent_companion.runtime.compaction import Prefix
+from agent_companion.runtime.end_run import END_RUN_TOOL, END_RUN_TOOL_NAME
 from agent_companion.runtime.engine import Runtime
 from agent_companion.runtime.speaker_tools import AUTHORIZE, CLEAR, STATUS, make_speaker_tools
 from agent_companion.runtime.sqlite_access import SQLiteAccess
@@ -134,10 +135,11 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
     def service_with(self, embed, *, threshold=0.5):
         return SpeakerProfiles(self.db, _ACCOUNT, threshold=threshold, embed=embed)
 
-    def speaker_tools(self, agent):
-        return Tools(make_speaker_tools(self.service, _PEER, session_id=agent.session_id, agent_id=agent.agent_id,
-                                        sqlite=SQLiteAccess(retry_locks=False, stopped=lambda: False),
-                                        send_text=AsyncMock(return_value=TextSendResult.SENT)))
+    def speaker_tools(self, agent, *, explicit_end=False):
+        tools = make_speaker_tools(self.service, _PEER, session_id=agent.session_id, agent_id=agent.agent_id,
+                                   sqlite=SQLiteAccess(retry_locks=False, stopped=lambda: False),
+                                   send_text=AsyncMock(return_value=TextSendResult.SENT))
+        return Tools((*tools, END_RUN_TOOL) if explicit_end else tools)
 
     async def sample(self, call, *segments):
         turn = call.enrollment()
@@ -398,6 +400,12 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events.count("声音匹配已生效。"), 1)
 
     async def test_authorization_opportunity_consumed_only_by_confirmed_opening(self):
+        await self._check_authorization_opening(explicit_end=False)
+
+    async def test_authorization_opening_allows_only_successful_end_run(self):
+        await self._check_authorization_opening(explicit_end=True)
+
+    async def _check_authorization_opening(self, *, explicit_end):
         schedulers = SessionSchedulers()
         route = _Route(SimpleNamespace(for_user=lambda _: Mock()), _PEER, history=self.db, open_agent=Mock(),
                        schedulers=schedulers, inputs=Mock(), on_text_input=lambda: None, speakers=self.service)
@@ -412,7 +420,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 for event in rounds.popleft():
                     yield event
 
-        tools = self.speaker_tools(agent)
+        tools = self.speaker_tools(agent, explicit_end=explicit_end)
         runtime = Runtime(agent.session_id, self.db, Model(), route.channel, tools=tools, agent=agent)
 
         def submit(batch):
@@ -454,9 +462,9 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         async def draining(voice):
             await _until(lambda: voice._output._active is not None and voice._output._active.draining)
 
-        async def idle():
+        async def idle(failure=None):
             await asyncio.wait_for(runtime.wait_idle(), 1)
-            self.assertIsNone(runtime.last_failure)
+            self.assertEqual(runtime.last_failure, failure)
 
         def status(call_id, ask=None):
             args = {} if ask is None else {"ask_on_opening": ask}
@@ -465,16 +473,21 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         def last_status():
             return json.loads(tool_calls(requests[-1])[-1].result)
 
+        def finish(*events):
+            if explicit_end:
+                return (*events, ToolReady(ToolCall("finish", END_RUN_TOOL_NAME, "{}")))
+            return events
+
         inquiry = TextDelta("是否同意本机从日常通话学习声音匹配？")
         try:
-            rounds.append([TextDelta("普通问候。")])
+            rounds.append(finish(TextDelta("普通问候。")))
             async with connected() as (voice, device, _):
                 await draining(voice)
                 self.assertTrue(any(device.pull(16)))
                 await idle()
                 self.assertFalse(profile.prompted)
 
-            rounds.extend(([status("normal", False)], [TextDelta("普通状态回复。")]))
+            rounds.extend(([status("normal", False)], finish(TextDelta("普通状态回复。"))))
             async with connected() as (voice, device, _):
                 await draining(voice)
                 self.assertNotIn("ask_on_opening", last_status())
@@ -482,7 +495,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 await idle()
                 self.assertFalse(profile.prompted)
 
-            rounds.extend(([TextDelta("声明前的问候。"), status("interrupted", True)], [inquiry]))
+            rounds.extend(([TextDelta("声明前的问候。"), status("interrupted", True)], finish(inquiry)))
             async with connected() as (voice, device, stop):
                 await draining(voice)
                 self.assertTrue(any(device.pull(16)))  # 同一请求提前输出的问候完整播出
@@ -492,24 +505,35 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 await draining(voice)
                 self.assertTrue(any(device.pull(1)))  # 询问只播放了部分 PCM
                 stop()
-                await idle()
+                await idle("voice_delivery_incomplete" if explicit_end else None)
                 self.assertFalse(profile.prompted)
 
-            rounds.extend(([status("old", True)], [inquiry]))
+            if explicit_end:
+                invalid_end = ToolReady(ToolCall("invalid-end", END_RUN_TOOL_NAME, '{"extra":true}'))
+                for disqualifying_tool in (invalid_end, status("extra-status")):
+                    rounds.extend(([status("declared", True)], finish(inquiry, disqualifying_tool)))
+                    async with connected() as (voice, device, _):
+                        await draining(voice)
+                        self.assertTrue(last_status()["ask_on_opening"])
+                        self.assertTrue(any(device.pull(16)))
+                        await idle()
+                        self.assertFalse(profile.prompted)
+
+            rounds.extend(([status("old", True)], finish(inquiry)))
             async with connected(delay_receipt=True) as (voice, device, stop):
                 await draining(voice)
                 self.assertTrue(last_status()["ask_on_opening"])
                 self.assertTrue(any(device.pull(16)))
                 await asyncio.wait_for(delivered.wait(), 1)
                 stop()
-                rounds.extend(([status("check")], [status("accepted", True)], [inquiry]))
+                rounds.extend(([status("check")], [status("accepted", True)], finish(inquiry)))
                 async with connected() as (new_voice, new_device, _):
                     self.assertIsNotNone(batches[-1][0].voice_opening)
                     # 提供本来可覆盖邀请正文的候选摘要，续轮中的邀请必须保留。
                     def candidate(session_id, covered):
                         offers = [row.message_id for row in self.db.read_after(session_id)
                                   if "征求首次" in row.message.text]
-                        if len(offers) == 5 and covered < offers[-1]:
+                        if len(offers) == len(batches) and covered < offers[-1]:
                             return Prefix(covered, offers[0], offers[-1]), Summary(offers[-1], "合成摘要")
                         return None
                     with patch.object(runtime._compactions, "ready", side_effect=candidate):
@@ -523,7 +547,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(profile.prompted)
                         self.assertIsNone(self.db.summary(agent.session_id))
 
-            rounds.extend(([status("already-prompted", True)], []))
+            rounds.extend(([status("already-prompted", True)], finish()))
             async with connected():
                 self.assertIsNone(batches[-1][0].voice_opening)
                 await idle()

@@ -148,7 +148,8 @@ def _checked_blocks(summary: Summary | None, blocks: Sequence[_Block], *, protec
                     replay_bytes: Callable[[Message], int | None]) -> tuple[list[_Projection], int]:
     if summary is not None and summary.covers_through >= protected_from:
         raise ModelError("protected_history_already_compacted")
-    protected = next(i for i, block in enumerate(blocks) if block.end_id >= protected_from)
+    # 仅有摘要的唤醒也可以空续轮：没有新的历史组可以作为保护线。
+    protected = next((i for i, block in enumerate(blocks) if block.end_id >= protected_from), len(blocks))
     result = []
     for index, block in enumerate(blocks):
         sizes = []

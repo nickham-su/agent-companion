@@ -15,10 +15,10 @@ from ..storage.sqlite import Agent, AgentRoleUnavailable, History, SingletonAgen
 from ..workspace import Workspace
 from .bash import BASH_TOOL_NAME, Bash
 from .compaction import Compactions
+from .end_run import END_RUN_TOOL, END_RUN_TOOL_NAME
 from .engine import Runtime
 from .history_tools import READ_HISTORY, SEARCH_HISTORY, make_history_tools
 from .send_text import SEND_TEXT_TOOL_NAME, TextSendBinding, make_send_text_tool
-from .silent_end import SILENT_END_TOOL, SILENT_END_TOOL_NAME
 from .speaker_tools import SPEAKER_TOOL_NAMES
 from .sqlite_access import SQLiteAccess
 from .timers import CANCEL_TIMER_TOOL_NAME, SET_TIMER_TOOL_NAME, Timers
@@ -30,7 +30,7 @@ _LOG = logging.getLogger(__name__)
 DELEGATE_TOOL_NAME = "delegate_to_agent"
 GET_AGENT_STATUS_TOOL_NAME = "get_agent_status"
 AGENT_TOOL_NAMES = frozenset({
-    SEND_TEXT_TOOL_NAME, SILENT_END_TOOL_NAME, GET_AGENT_STATUS_TOOL_NAME,
+    SEND_TEXT_TOOL_NAME, END_RUN_TOOL_NAME, GET_AGENT_STATUS_TOOL_NAME,
     SEARCH_HISTORY, READ_HISTORY,
     *SPEAKER_TOOL_NAMES,
     DELEGATE_TOOL_NAME, SET_TIMER_TOOL_NAME, CANCEL_TIMER_TOOL_NAME, BASH_TOOL_NAME, VIEW_IMAGE_TOOL.spec.name,
@@ -150,7 +150,7 @@ class AgentTree:
             available = {DELEGATE_TOOL_NAME: self._delegate_tool, BASH_TOOL_NAME: self._bash.tool,
                          GET_AGENT_STATUS_TOOL_NAME: self._status_tool,
                          VIEW_IMAGE_TOOL.spec.name: VIEW_IMAGE_TOOL, SEND_TEXT_TOOL_NAME: self._send_text_tool,
-                         SILENT_END_TOOL_NAME: SILENT_END_TOOL}
+                         END_RUN_TOOL_NAME: END_RUN_TOOL}
             available.update((tool.spec.name, tool) for tool in self._history_tools)
             if agent.parent_agent_id is None:
                 available.update((tool.spec.name, tool) for tool in self._root_tools)
