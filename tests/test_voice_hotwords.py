@@ -61,13 +61,13 @@ class VoiceHotwordsTest(unittest.IsolatedAsyncioTestCase):
             select.assert_called_once_with((twenty_one,))
             self.assertIs(voice.hotword_snapshot, snapshot)
 
-    async def test_slow_refresh_keeps_old_snapshot_and_coalesces_to_latest_ten_replies(self):
+    async def test_slow_refresh_keeps_old_snapshot_and_coalesces_to_latest_twenty_replies(self):
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))  # VAD 使用默认池。
         voice = self._voice(hotwords_enabled=True)
         entered, release = asyncio.Event(), Event()
         first, blocked = _TEXT + "0", _TEXT + "1"
-        more = [_TEXT + str(i) for i in range(2, 16)]
+        more = [_TEXT + str(i) for i in range(2, 21)]
         old, intermediate, newest = (HotwordSnapshot(english=(term,)) for term in ("first", "slow", "latest"))
 
         def select(replies):
@@ -102,7 +102,7 @@ class VoiceHotwordsTest(unittest.IsolatedAsyncioTestCase):
                     await self._wait_refresh(latest)
                 self.assertIs(voice.hotword_snapshot, newest)
                 self.assertEqual([call.args[0] for call in choose.call_args_list],
-                                 [(first,), (first, blocked), tuple(more[-10:])])
+                                 [(first,), (first, blocked), (blocked, *more)])
         finally:
             release.set()
 

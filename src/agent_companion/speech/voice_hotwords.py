@@ -5,10 +5,9 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 from ..protocol import DeliveryStatus, Receipt
-from .hotwords import HotwordSnapshot, select_hotwords
+from .hotwords import HOTWORD_REPLY_WINDOW, HotwordSnapshot, select_hotwords
 
 _MIN_REPLY_CHARS = 20
-_MAX_REPLIES = 10
 
 
 class CallHotwords:
@@ -16,7 +15,7 @@ class CallHotwords:
 
     def __init__(self) -> None:
         self.snapshot: HotwordSnapshot | None = None
-        self._replies: deque[str] = deque(maxlen=_MAX_REPLIES)
+        self._replies: deque[str] = deque(maxlen=HOTWORD_REPLY_WINDOW)
         self._executor: ThreadPoolExecutor | None = None
         self._refresh: asyncio.Future[HotwordSnapshot | None] | None = None
         self._dirty = False

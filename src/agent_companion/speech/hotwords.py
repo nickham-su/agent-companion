@@ -19,7 +19,7 @@ _TERMS = re.compile(
     r"(?P<han>[\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
     r"\U00020000-\U0002fa1f\U00030000-\U000323af]+)|" + _ASCII_TERM.pattern
 )
-_MAX_REPLIES = 10
+HOTWORD_REPLY_WINDOW = 20
 _CHINESE_FLOOR = 3
 _ENGLISH_FLOOR = 563
 
@@ -116,7 +116,7 @@ def _rank(tally: Mapping[str, tuple[int, int]], frequencies: Mapping[str, int],
 def select_hotwords(replies: Sequence[str]) -> HotwordSnapshot | None:
     """同步计算快照；传入稳定的已合格正文，按从旧到新排列。
 
-    仅处理最后十条。首次非空调用会加载词表，调用方应在后台线程执行，
+    仅处理最近 HOTWORD_REPLY_WINDOW 条。首次非空调用会加载词表，调用方应在后台线程执行，
     不要在 ASR 启动路径上调用。初始化串行，之后多线程只读共享资源。
     返回 None 表示整体不可用；英文数据加载失败只省略英文。
     """
@@ -126,7 +126,7 @@ def select_hotwords(replies: Sequence[str]) -> HotwordSnapshot | None:
         resources = _get_resources()
         chinese: dict[str, tuple[int, int]] = {}
         english: dict[str, tuple[int, int]] = {}
-        for index, reply in enumerate(replies[-_MAX_REPLIES:]):
+        for index, reply in enumerate(replies[-HOTWORD_REPLY_WINDOW:]):
             han_terms: set[str] = set()
             english_terms: set[str] = set()
             text = normalize("NFKC", reply)

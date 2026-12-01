@@ -50,10 +50,10 @@ class HotwordTests(unittest.TestCase):
         self.assertEqual(select_hotwords((" ".join(han),)), HotwordSnapshot(chinese=han[:40]))
         self.assertEqual(select_hotwords(("brief",)), HotwordSnapshot(english=("brief",)))
 
-    def test_uses_only_latest_ten_replies(self):
+    def test_uses_only_latest_twenty_replies(self):
         self._fake_resources({}, {})
-        result = select_hotwords(("过时 ancient",) + ("现在 now",) * 10)
-        self.assertEqual(result, HotwordSnapshot(chinese=("现在",), english=("now",)))
+        result = select_hotwords(("过时 ancient", "保留 retained") + ("现在 now",) * 19)
+        self.assertEqual(result, HotwordSnapshot(chinese=("现在", "保留"), english=("now", "retained")))
 
     def test_english_resource_failures_keep_and_reuse_chinese(self):
         cases = {
