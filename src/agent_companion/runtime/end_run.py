@@ -19,7 +19,6 @@ async def _request_end_run(args: dict[str, Any], _: ToolContext) -> str:
 END_RUN_TOOL = Tool(ToolSpec(
     END_RUN_TOOL_NAME,
     "结束本次运行。只输出正文或不输出都不会结束；完成任务后请调用本工具。"
-    "参数为空对象 {}，可与正文和其他工具同时输出；同批工具结算后结束。"
-    "如需向父 Agent 回报，请在调用本工具的同一次响应中输出回报正文；无正文则不通知父 Agent。",
+    "参数为空对象 {}，可与正文和其他工具同时输出；同批工具结算后结束。",
     {"type": "object", "properties": {}, "additionalProperties": False},
 ), _request_end_run)
