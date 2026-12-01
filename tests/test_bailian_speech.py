@@ -288,6 +288,73 @@ class BailianASRTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(socket.messages[0]["payload"]["input"], {})
                 self.assertEqual(socket.actions(), ["run-task", "finish-task"])
 
+    async def test_stream_hotword_log_splits_languages_and_keeps_terms_last(self):
+        async def respond(socket, raw):
+            if not isinstance(raw, bytes) and socket.finish.is_set():
+                socket.sentence(1, "合成转写")
+                socket.event("task-finished")
+
+        adapter = self.asr()
+        with_hotwords = adapter.capabilities().streaming_hotwords
+        snapshot = HotwordSnapshot(
+            chinese=("示例术语", "甲" * 16, " pad "),
+            english=("alpha", "alpha beta gamma delta epsilon zeta eta theta", "bad\nterm"),
+        )
+        socket = _Socket(on_send=respond)
+        async with _using_socket(socket):
+            with self.assertLogs("agent_companion.speech.bailian_asr", level="DEBUG") as logs:
+                self.assertEqual(await with_hotwords(_frames(b"\x01\x00"), snapshot), "合成转写")
+        messages = [record.getMessage() for record in logs.records
+                    if record.getMessage().startswith("bailian asr hotwords;")]
+        self.assertEqual(messages, [
+            "bailian asr hotwords; lang=zh kept=1 dropped=2 truncated=false terms=示例术语",
+            "bailian asr hotwords; lang=en kept=1 dropped=2 truncated=false terms=alpha",
+        ])
+        self.assertEqual(socket.messages[0]["payload"]["parameters"]["vocabulary"],
+                         {"示例术语": 3, "alpha": 3})
+
+    async def test_stream_hotword_log_reports_empty_and_truncated_groups(self):
+        async def respond(socket, raw):
+            if not isinstance(raw, bytes) and socket.finish.is_set():
+                socket.sentence(1, "合成转写")
+                socket.event("task-finished")
+
+        adapter = self.asr()
+        with_hotwords = adapter.capabilities().streaming_hotwords
+        words = tuple(f"甲{index:03d}" + "乙" * 11 for index in range(100))
+        socket = _Socket(on_send=respond)
+        async with _using_socket(socket):
+            with self.assertLogs("agent_companion.speech.bailian_asr", level="DEBUG") as logs:
+                await with_hotwords(_frames(b"\x01\x00"), HotwordSnapshot(chinese=words))
+        messages = [record.getMessage() for record in logs.records
+                    if record.getMessage().startswith("bailian asr hotwords;")]
+        self.assertEqual(messages, [
+            "bailian asr hotwords; lang=zh kept=100 dropped=0 truncated=true terms=" + "|".join(words[:75]),
+            "bailian asr hotwords; lang=en kept=0 dropped=0 truncated=false terms=",
+        ])
+        self.assertEqual(socket.messages[0]["payload"]["parameters"]["vocabulary"],
+                         {word: 3 for word in words})
+
+    async def test_hotword_log_is_absent_for_file_requests_and_disabled_debug(self):
+        async def respond(socket, raw):
+            if not isinstance(raw, bytes) and socket.finish.is_set():
+                socket.sentence(1, "合成转写")
+                socket.event("task-finished")
+
+        adapter = self.asr()
+        with_hotwords = adapter.capabilities().streaming_hotwords
+        with patch.object(bailian_asr._LOG, "debug") as debug:
+            async with _using_socket(_Socket(on_send=respond)):
+                self.assertEqual(await adapter.transcribe(AudioFile(_wav())), "合成转写")
+        debug.assert_not_called()
+
+        with patch.object(bailian_asr._LOG, "isEnabledFor", return_value=False), \
+                patch.object(bailian_asr._LOG, "debug") as debug:
+            async with _using_socket(_Socket(on_send=respond)):
+                self.assertEqual(await with_hotwords(_frames(b"\x01\x00"), HotwordSnapshot(chinese=("示例术语",))),
+                                 "合成转写")
+        debug.assert_not_called()
+
     async def test_incomplete_ogg_opus_rejected_before_dialing(self):
         head, tags, last = _opus_pages()
         silence = b"\xf8\xff\xfe"

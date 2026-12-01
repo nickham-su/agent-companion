@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import io
+import logging
 import struct
 from typing import Any
 import wave
@@ -17,7 +18,10 @@ from .bailian_ws import ASR_MODEL, MAX_EVENTS, BailianConnection, InvalidEvent, 
 from .hotwords import HotwordSnapshot
 
 
+_LOG = logging.getLogger(__name__)
+
 _HOTWORD_WEIGHT = 3
+_HOTWORD_LOG_CHARS = 1_200
 _SAMPLE_RATE = 16_000
 _PACKET_BYTES = 3_200  # 16 kHz s16le 单声道的 100 ms；也是文件发送的单包上限。
 _MAX_TRANSCRIPT_CHARS = 65_536
@@ -209,6 +213,19 @@ def _reap(worker: asyncio.Task) -> None:
         worker.exception()
 
 
+def _log_hotwords(lang: str, terms: list[str], dropped: int) -> None:
+    """热词原文放在行末；超长时按排名截断，避免整行不可读。"""
+    shown: list[str] = []
+    size = -1
+    for term in terms:
+        size += len(term) + 1
+        if size > _HOTWORD_LOG_CHARS:
+            break
+        shown.append(term)
+    _LOG.debug("bailian asr hotwords; lang=%s kept=%d dropped=%d truncated=%s terms=%s",
+               lang, len(terms), dropped, str(len(shown) < len(terms)).lower(), "|".join(shown))
+
+
 @contextmanager
 def _asr_errors(phase: AsrPhase) -> Iterator[None]:
     """将网络或协议异常转成固定诊断类别，不保留异常原文。"""
@@ -291,13 +308,22 @@ class BailianASR:
 
     async def _transcribe_stream_with_hotwords(self, frames: AsyncIterator[bytes], snapshot: HotwordSnapshot) -> str:
         vocabulary: dict[str, int] = {}
-        for term in (*snapshot.chinese, *snapshot.english):
-            if not term.isprintable() or term != term.strip() or not any(char.isalnum() for char in term):
-                continue
-            # 百炼按整条词的字符类型计数；混合词的字符上限包含空格。
-            within_limit = len(term.split(" ")) <= 7 if term.isascii() else len(term) <= 15
-            if within_limit:
+        for lang, terms in (("zh", snapshot.chinese), ("en", snapshot.english)):
+            kept: list[str] = []
+            dropped = 0
+            for term in terms:
+                if not term.isprintable() or term != term.strip() or not any(char.isalnum() for char in term):
+                    dropped += 1
+                    continue
+                # 百炼按整条词的字符类型计数；混合词的字符上限包含空格。
+                within_limit = len(term.split(" ")) <= 7 if term.isascii() else len(term) <= 15
+                if not within_limit:
+                    dropped += 1
+                    continue
                 vocabulary[term] = _HOTWORD_WEIGHT
+                kept.append(term)
+            if _LOG.isEnabledFor(logging.DEBUG):
+                _log_hotwords(lang, kept, dropped)
         if not vocabulary:
             return await self.transcribe_stream(frames)
         return await self._transcribe_stream(frames, vocabulary=vocabulary)
