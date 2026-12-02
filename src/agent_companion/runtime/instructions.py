@@ -71,8 +71,8 @@ def _parse_role(name: str, text: str) -> AgentRole:
         raise _invalid_role(name, "头部 TOML 格式错误") from None
     if name == "main.md" and "singleton" in fields:
         raise _invalid_role(name, "singleton 仅适用于子角色，主角色不得配置")
-    if fields.keys() - {"description", "tools", "model_id", "singleton"}:
-        raise _invalid_role(name, "头部有未知字段，仅支持 description、tools、model_id 和子角色的 singleton")
+    if fields.keys() - {"description", "tools", "model_id", "singleton", "quick_reply_mode"}:
+        raise _invalid_role(name, "头部有未知字段，仅支持 description、tools、model_id、quick_reply_mode 和子角色的 singleton")
     singleton = fields.get("singleton", False)
     if not isinstance(singleton, bool):
         raise _invalid_role(name, "singleton 必须为布尔值 true 或 false")
@@ -90,7 +90,11 @@ def _parse_role(name: str, text: str) -> AgentRole:
     if len(set(tools)) != len(tools):
         raise _invalid_role(name, "tools 不得重复声明工具")
     # 二进制读取和偏移切片保留 CRLF、正文分隔线及其他字符。
-    return AgentRole(text[closing.end():], tuple(tools), description, model_id, singleton=singleton)
+    try:
+        return AgentRole(text[closing.end():], tuple(tools), description, model_id, singleton=singleton,
+                         quick_reply_mode=fields.get("quick_reply_mode", False))
+    except ConfigError as exc:
+        raise _invalid_role(name, str(exc)) from None
 
 
 def _role_id(name: str) -> str:

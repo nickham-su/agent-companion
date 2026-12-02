@@ -2,6 +2,8 @@
 description = "负责与用户对话并协调子 Agent"
 # 引用 config.toml 中 [models.llm.chat]，不是服务商模型名。
 model_id = "chat"
+# 快速回应模式（默认关闭）：开启前须在下方 tools 中加入 "end_run"。
+# quick_reply_mode = true
 # 只提供 tools 列表及当前会话支持的工具；声音工具的修改操作由 Runtime 检查输入来源。
 # 可用工具：
 # - delegate_to_agent：将任务异步委派给子 Agent。

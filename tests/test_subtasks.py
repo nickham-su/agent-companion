@@ -896,6 +896,35 @@ class SubtaskTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self._acceptances(child_session)["finish-child"], {"status": "accepted"})
             self.assertEqual([outcome.run_id for outcome in self.history.outcomes(child_session)], [run.run_id] * 2)
 
+    async def test_quick_reply_mode_applies_to_human_request_but_not_delegated_input(self):
+        roles = demo_roles()
+        roles["main"] = replace(roles["main"], tools=(DELEGATE_TOOL_NAME, END_RUN_TOOL_NAME), quick_reply_mode=True)
+        roles["general"] = replace(roles["general"], tools=(END_RUN_TOOL_NAME,), quick_reply_mode=True)
+
+        async def answer(messages, tools):
+            last = messages[-1]
+            if last.content == "请分派任务":
+                yield ToolReady(_call("blocked", "不应分派"))
+            elif last.tool_calls and last.tool_calls[0].id == "blocked":
+                yield TextDelta("正在分派")
+                yield ToolReady(_call("accepted", "委派输入"))
+                yield ToolReady(ToolCall("finish-main", END_RUN_TOOL_NAME, "{}"))
+            elif last.content == "委派输入":
+                self.assertEqual(last.source, UserSource("delegation"))
+                yield ToolReady(ToolCall("finish-child", END_RUN_TOOL_NAME, "{}"))
+
+        model = _Model(answer)
+        async with running_agent(self.settings, self.history, model, self.channel,
+                                 session_id="main", roles=roles) as (main, tree):
+            main.submit_messages((MessageDelivery(Message("user", "请分派任务"), "trigger"),))
+            await _wait(tree.wait_idle())
+            self.assertEqual(self._acceptances()["blocked"]["error"], "reply_required")
+            run = self._run("accepted")
+            self.assertEqual((run.status, run.result, run.error), ("completed", None, None))
+            session = self._session(self._acceptances()["accepted"])
+            self.assertEqual(self._acceptances(session)["finish-child"], {"status": "accepted"})
+            self.assertEqual(len(self.history.outcomes(session)), 1)
+
     async def test_round_budget_is_per_run_and_late_results_survive_exhaustion(self):
         release_children, failed = asyncio.Event(), asyncio.Event()
         roles = demo_roles()

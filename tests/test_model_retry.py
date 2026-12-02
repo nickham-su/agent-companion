@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import closing
 from dataclasses import replace
+import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -10,10 +11,11 @@ import httpx
 from agent_companion.config import RuntimeSettings
 from agent_companion.models import _http_stream
 from agent_companion.models.deepseek import DeepSeek
-from agent_companion.protocol import (AssistantPartsReady, InputUsage, Message, MessageDelivery, ModelClosing,
+from agent_companion.protocol import (AssistantPartsReady, AsyncToolResult, InputUsage, Message, MessageDelivery, ModelClosing,
                                       ModelError, PrivateData, Reasoning, TextDelta, ToolReady)
 from agent_companion.runtime import engine
 from agent_companion.runtime.context import Context, PreparedContext
+from agent_companion.runtime.end_run import END_RUN_TOOL
 from agent_companion.runtime.model_deadline import model_deadline_at
 from agent_companion.runtime.tools import Tool, Tools
 from agent_companion.storage.sqlite import History
@@ -599,6 +601,84 @@ class ModelRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(model.requests), 2)
         self.assertEqual(model.requests[0][0][-1].content, "history")
         self.assertEqual(model.requests[1][0][-1].content, "real input")
+
+    async def test_quick_reply_mode_preserves_recorded_input_when_connection_backoff_is_preempted(self):
+        human = "尚未入模的消息"
+        requests, ran = [], []
+        self.enterContext(patch.object(engine, "_MODEL_RETRY_INITIAL_DELAY", 30))
+
+        async def end(args, context):
+            ran.append(context.call_id)
+            return await END_RUN_TOOL.handler(args, context)
+
+        def vendor(request):
+            requests.append(json.loads(request.content)["messages"])
+            if len(requests) == 1:
+                raise httpx.ConnectError("synthetic connection failure", request=request)
+            self.assertIn(len(requests), (2, 3))
+            first_response = len(requests) == 2
+            call_id = "too-early" if first_response else "finish"
+            delta = {"tool_calls": [{"index": 0, "id": call_id, "type": "function",
+                                    "function": {"name": END_RUN_TOOL.spec.name, "arguments": "{}"}}]}
+            if not first_response:
+                delta["content"] = "收到"
+            frame = json.dumps({"choices": [{"delta": delta, "finish_reason": "tool_calls"}]})
+            return httpx.Response(200, stream=ResponseBody(f"data: {frame}\n\ndata: [DONE]\n\n".encode()))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(vendor)) as client:
+            model = DeepSeek(client)
+            channel = Channel()
+            runtime, history = self.setup_runtime(model, channel, quick_reply_mode=True,
+                                                  tools=Tools([replace(END_RUN_TOOL, handler=end)]))
+            try:
+                runtime.submit_messages([MessageDelivery(Message("user", human), "record")])
+                await asyncio.wait_for(runtime.wait_idle(), 2)
+                self.assertEqual(requests, [])
+                runtime.trigger_run()
+                async with asyncio.timeout(2):
+                    while runtime._trigger_retry_wake is None:
+                        await asyncio.sleep(0)
+                self.assertEqual(len(requests), 1)  # 已连接失败，空唤醒正处于退避等待。
+                notice = Message("async_tool_result", async_result=AsyncToolResult("generic", {}, text="异步结果"))
+                runtime.submit_messages([MessageDelivery(notice, "trigger")])
+                await asyncio.wait_for(runtime.wait_idle(), 2)
+            finally:
+                await runtime.close()
+                await model.aclose()
+
+        self.assertIsNone(runtime.last_failure)
+        self.assertEqual(ran, ["finish"])
+        self.assertEqual(len(requests), 3)
+        for request in requests[:2]:
+            self.assertTrue(any(item["role"] == "user" and item["content"] == human for item in request))
+        self.assertTrue(any(item["role"] == "tool" and item["tool_call_id"] == "too-early"
+                            and json.loads(item["content"])["error"] == "reply_required" for item in requests[2]))
+        self.assertEqual([text for _, text in channel.replies], ["收到"])
+        first, second = history.outcomes("main")
+        self.assertEqual(first.run_id, second.run_id)  # 被抢占的首个 Run 没有回复可结算。
+
+    async def test_quick_reply_mode_does_not_rearm_responded_input_in_later_run(self):
+        async def partial():
+            yield TextDelta(" ")  # 是有效响应证据，但不能放行工具。
+            raise ModelError("truncated_stream")
+
+        for response, failure in ((events(), "tool_round_limit"),
+                                  (events(ModelClosing(complete=True)), "tool_round_limit"),
+                                  (partial, "model_failed")):
+            with self.subTest(response=response.__name__, failure=failure):
+                model = ScriptModel(response, events(ToolReady(replace(CALL, name=END_RUN_TOOL.spec.name))))
+                runtime, history = self.setup_runtime(model, quick_reply_mode=True, tools=Tools([END_RUN_TOOL]),
+                                                      settings=RuntimeSettings(max_tool_rounds=1))
+                runtime.submit_messages(input_message("真人消息"))
+                await asyncio.wait_for(runtime.wait_idle(), 2)
+                self.assertEqual(runtime.last_failure, failure)
+                runtime.submit_messages([MessageDelivery(Message("state_event", "非真人唤醒"), "trigger")])
+                await asyncio.wait_for(runtime.wait_idle(), 2)
+
+                self.assertIsNone(runtime.last_failure)
+                self.assertIn(Message("user", "真人消息"), model.requests[1][0])
+                (call,) = history.read_after("main")[-1].message.tool_calls
+                self.assertEqual(json.loads(call.result), {"status": "accepted"})
 
     async def test_queued_input_does_not_preempt_ordinary_retry(self):
         sleeping, release = asyncio.Event(), asyncio.Event()

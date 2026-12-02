@@ -38,6 +38,7 @@ _MODEL_RETRY_BUDGET = 600
 _MODEL_RETRY_INITIAL_DELAY = 1
 _MODEL_RETRY_MAX_DELAY = 30
 _MODEL_CLOSE_GRACE = 1.0  # 关停只等待已退役的模型任务自行完成，不再次取消。
+_REPLY_REQUIRED = '{"error":"reply_required","message":"必须先回应用户再调用工具"}'
 
 
 def _settled_parts(visible: str, calls: Sequence[ToolCall], results: dict[str, str],
@@ -65,6 +66,10 @@ def _settled_parts(visible: str, calls: Sequence[ToolCall], results: dict[str, s
         parts.append(Text(visible[offset:]))
     parts.extend(replace(call, result=results.get(call.id)) for call in pending.values())
     return tuple(parts)
+
+
+def _is_human_message(message: Message) -> bool:
+    return message.kind == "user" and message.source == UserSource("human")
 
 
 class _InputWriteFailed(Exception):
@@ -100,6 +105,11 @@ class _RunResult:
     silent: bool = False
 
 
+@dataclass(slots=True)
+class _QuickReply:
+    pending: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class ActiveRun:
     run_id: str
@@ -114,7 +124,7 @@ class Runtime:
                  thinking: bool = False, instructions: str | None = None, delivery_idle_timeout: float | None = None,
                  retry_sqlite_locks: bool = False, compactions: Compactions | None = None,
                  workspace: Workspace | None = None, agent: Agent | None = None, model_origin: bytes | None = None,
-                 reply_to_parent: Callable[[AgentReply], bool] | None = None) -> None:
+                 reply_to_parent: Callable[[AgentReply], bool] | None = None, quick_reply_mode: bool = False) -> None:
         if not session_id:
             raise ValueError("session_id must be non-empty")
         if agent is not None and agent.session_id != session_id:
@@ -133,6 +143,13 @@ class Runtime:
         self._workspace = workspace
         self._tools = tools if tools is not None else Tools()
         self._explicit_end = any(spec.name == END_RUN_TOOL_NAME for spec in self._tools.specs)
+        if not isinstance(quick_reply_mode, bool):
+            raise ValueError("quick_reply_mode 必须为布尔值 true 或 false")
+        if quick_reply_mode and not self._explicit_end:
+            raise ValueError("quick_reply_mode 启用时必须提供 end_run 工具")
+        self._quick_reply_mode = quick_reply_mode
+        # 一个 Session 的输入由此 Runtime 串行写入；只保留待确认入模的输入 ID 范围，不积攒逐条状态。
+        self._unseen_human_span: tuple[int, int] | None = None
         self._settings = settings if settings is not None else RuntimeSettings()
         self._thinking = thinking
         self._instructions = instructions
@@ -316,6 +333,18 @@ class Runtime:
         # 只移除本次事务已确认的批次。
         for _ in range(batch_count):
             self._pending.popleft()
+        if self._quick_reply_mode and ids:
+            def human(delivery: MessageDelivery) -> bool:
+                return delivery.delegation is None and _is_human_message(delivery.message)
+
+            if len(ids) == len(batch):
+                human_ids = [message_id for message_id, item in zip(ids, batch, strict=True) if human(item)]
+            else:
+                # 只有委派条目可能被跳过；存储已改写已消费委派的来源，投影时再按真实来源筛选。
+                human_ids = ids if any(map(human, batch)) else []
+            if human_ids:
+                prior = self._unseen_human_span
+                self._unseen_human_span = (prior[0] if prior is not None else human_ids[0], human_ids[-1])
         # 委派条目可能未写入。无法一一对应时不授予依据，不把某条的来源借给其他消息。
         if len(ids) == len(batch):
             names = {spec.name for spec in self._tools.specs}
@@ -342,6 +371,7 @@ class Runtime:
         recorded = False
         result = None
         fresh_inputs: _FreshInputs = {}
+        quick_reply = _QuickReply() if self._quick_reply_mode else None
         try:
             if trigger is None:
                 restart_from = self._restart_from
@@ -351,7 +381,7 @@ class Runtime:
                 if recorded:
                     self._active_run = ActiveRun(run_id)
                     protected_from = restart_from if merged and restart_from is not None else message_ids[0]
-                    result = await self._run(run_id, protected_from, fresh_inputs=fresh_inputs)
+                    result = await self._run(run_id, protected_from, fresh_inputs=fresh_inputs, quick_reply=quick_reply)
             else:
                 self._restart_from = None
 
@@ -364,7 +394,8 @@ class Runtime:
                     recorded = True
                     self._active_run = ActiveRun(run_id)
                     result = await self._run(run_id, prepared.protected_from, first_context=prepared,
-                                              can_dispatch_first=can_start, fresh_inputs=fresh_inputs)
+                                              can_dispatch_first=can_start, fresh_inputs=fresh_inputs,
+                                              quick_reply=quick_reply)
         except _InputWriteFailed as exc:
             self.last_failure = "input_write_failed"
             cause = exc.__cause__
@@ -459,7 +490,7 @@ class Runtime:
             return None
 
     async def _run(self, run_id: str, protected_from: int, *,
-                   fresh_inputs: _FreshInputs,
+                   fresh_inputs: _FreshInputs, quick_reply: _QuickReply | None,
                    first_context: PreparedContext | None = None,
                    can_dispatch_first: Callable[[], bool] | None = None) -> _RunResult | None:
         def can_send() -> bool:
@@ -491,7 +522,7 @@ class Runtime:
             run_start = prepared.run_start
             result = await self._reply(
                 run_id, prepared, can_dispatch=can_dispatch_first if index == 0 else None,
-                fresh_inputs=fresh_inputs, voice_opening=voice_opening)
+                fresh_inputs=fresh_inputs, voice_opening=voice_opening, quick_reply=quick_reply)
             if result.model_status != "complete":
                 if (result.model_status != "model_interrupted" or self._reply_to_parent is not None
                         or self._explicit_end):
@@ -521,7 +552,8 @@ class Runtime:
 
     async def _reply(self, run_id: str, prepared: PreparedContext, *,
                      can_dispatch: Callable[[], bool] | None,
-                     fresh_inputs: _FreshInputs, voice_opening: VoiceOpening | None) -> _ReplyResult:
+                     fresh_inputs: _FreshInputs, voice_opening: VoiceOpening | None,
+                     quick_reply: _QuickReply | None) -> _ReplyResult:
         self._reply_commit_failed = False  # 新回复有自己的结算，不沿用上一条的失败。
         trigger_preempted = False
         loop = asyncio.get_running_loop()
@@ -568,6 +600,8 @@ class Runtime:
         request_locks = self._tools.request_locks()
         accepted_calls: dict[str, ToolCall] = {}
         scheduled: dict[str, asyncio.Task[bool]] = {}
+        # 等正文的调用已暂存但未派发；放行时按接收顺序创建任务，避免后来帧抢串行锁。
+        deferred: list[ToolCall] = []
         # 仅通过授权及参数验证的控制调用等待请求终态；普通工具和正文仍实时处理。
         end_run_allowed: asyncio.Future[bool] = loop.create_future()
         settled_end_runs: set[str] = set()
@@ -603,6 +637,7 @@ class Runtime:
         delivery: asyncio.Task[Receipt] | None = None
         has_user_channel = self._channel is not None
         model_complete = False
+        model_task: asyncio.Task[bool] | None = None
         superseded: asyncio.Future[None] = loop.create_future()
         reply_closed = False
         voice_incomplete = False
@@ -629,7 +664,7 @@ class Runtime:
             return (receipt is not None and receipt.status != DeliveryStatus.FULL
                     and is_generated_prefix(receipt.confirmed))
 
-        def can_start_serial_tool() -> bool:
+        def can_start_tool() -> bool:
             # 工具拿锁可能先于 Runtime 汇合点恢复；直接检查投递任务的同步终态。
             # 汇合后也尊重投递超时等不完整结算。
             return not (self._closed or superseded.done() or voice_incomplete or voice_interrupted())
@@ -642,13 +677,27 @@ class Runtime:
         def can_accept_model_events() -> bool:
             return accept_model_events and not (self._closed or superseded.done() or voice_interrupted())
 
-        async def run_tool(call: ToolCall, context: ToolContext) -> bool:
+        def can_start_delayed_tool() -> bool:
+            if not can_start_tool():
+                return False
+            if model_complete:
+                return True  # 已验证完整结束，工具仍可结算，不再受生成截止约束。
+            if not accept_model_events or model_deadline_reached():
+                return False
+            # 读流任务可能先于 Runtime 汇合报告超时或取消。
+            return (model_task is None or not model_task.done()
+                    or (not model_task.cancelled() and not isinstance(model_task.exception(), TimeoutError)))
+
+        async def run_tool(call: ToolCall, context: ToolContext, *, delayed: bool, rejection: str | None) -> bool:
             try:
-                if superseded.done():
+                if rejection is not None:
+                    result = rejection
+                elif superseded.done() or (delayed and not can_start_delayed_tool()):
                     result = TOOL_CANCELLED  # 调用已记录，处理器尚未开始。
                 else:
-                    result = await self._tools.execute(call, context, request_locks=request_locks,
-                                                       can_start_serial=can_start_serial_tool)
+                    result = await self._tools.execute(
+                        call, context, request_locks=request_locks,
+                        can_start_serial=can_start_delayed_tool if delayed else can_start_tool)
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise  # 未返回结果的工具维持原有取消行为。
@@ -678,6 +727,19 @@ class Runtime:
                 settled_end_runs.add(call.id)
             return True
 
+        def schedule_tool(call: ToolCall, *, delayed: bool = False, rejection: str | None = None) -> None:
+            context = ToolContext(self.session_id, run_id, call.id,
+                                  agent_id=self.agent.agent_id if self.agent is not None else None,
+                                  workspace=self._workspace, reply_id=info.reply_id,
+                                  feishu_contact_refs=MappingProxyType(contact_refs),
+                                  declare_voice_opening=declare_voice_opening if call.name == SPEAKER_STATUS else None)
+            scheduled[call.id] = loop.create_task(run_tool(call, context, delayed=delayed, rejection=rejection))
+
+        def flush_deferred(*, rejection: str | None = None) -> None:
+            for call in deferred:
+                schedule_tool(call, delayed=True, rejection=rejection)
+            deferred.clear()
+
         def disarm_model_deadlines() -> None:
             for deadline in (read_deadline, round_deadline):
                 if deadline is not None:
@@ -685,6 +747,19 @@ class Runtime:
 
         def model_deadline_reached() -> bool:
             return any(deadline is not None and deadline.expired() for deadline in (read_deadline, round_deadline))
+
+        projected_humans_through: int | None = None
+
+        def discard_unseen_humans_through(through: int) -> None:
+            span = self._unseen_human_span
+            if span is not None and through >= span[0]:
+                self._unseen_human_span = (through + 1, span[1]) if through < span[1] else None
+
+        def confirm_model_response() -> None:
+            nonlocal projected_humans_through
+            if projected_humans_through is not None:
+                discard_unseen_humans_through(projected_humans_through)
+                projected_humans_through = None
 
         async def read_attempt(request: list[Message], schedule_summary: Callable[[], None] | None,
                                renew_idle: Callable[[], None] | None = None) -> bool | ModelError:
@@ -714,6 +789,8 @@ class Runtime:
                             return False
                         if model_deadline_reached():
                             raise TimeoutError
+                        if can_accept_model_events() and not (owner.cancelling() or reader.cancelling()):
+                            confirm_model_response()  # 正常的空响应也确认请求；取消后的 EOF 不算。
                         model_complete = True
                         return True
                     # 即使打断信号与这一帧同时就绪，也不能发布它或启动新的工具。
@@ -728,12 +805,14 @@ class Runtime:
                         # 已在传输收尾的适配器仍可能吐出缓存的终态；超时后不启动工具。
                         raise TimeoutError
                     if ((isinstance(event, TextDelta) and event.text) or isinstance(event, ToolReady)):
+                        confirm_model_response()
                         made_progress = True
                         if renew_idle is not None:
                             renew_idle()
                     if isinstance(event, ModelClosing):
                         reader_closing = True
                         if event.complete:
+                            confirm_model_response()
                             disarm_model_deadlines()
                             model_complete = True
                             if has_user_channel:
@@ -766,12 +845,19 @@ class Runtime:
                             if first_handoff and reply.voice_delivery:
                                 # 先让语音投递进入同一回执接口，以便拒收先于相邻工具帧。
                                 await delivery_started
+                        if (quick_reply is not None and quick_reply.pending and event.text.strip()
+                                and can_accept_model_events() and not model_deadline_reached()):
+                            quick_reply.pending = False
+                            flush_deferred()
                     elif isinstance(event, InputUsage):
+                        confirm_model_response()
                         input_tokens = event.input_tokens
                     elif isinstance(event, AssistantPartsReady):
                         if output_parts is not None:
                             raise ModelError("invalid_sse_event")
                         output_parts = event.parts
+                        if output_parts:
+                            confirm_model_response()
                     elif isinstance(event, ToolReady):
                         call = event.call
                         if call.id in accepted_calls:
@@ -801,21 +887,19 @@ class Runtime:
                         except Exception:
                             reply_write_failed()
                             raise _ToolCallWriteFailed from None
+                        wait_for_text = quick_reply is not None and quick_reply.pending
                         if persisted:
                             accepted_calls[call.id] = call
+                            if wait_for_text:
+                                deferred.append(call)
                         if not can_accept_model_events():
                             reader_closing = True
                             disarm_model_deadlines()
                             return False
                         if not persisted or model_deadline_reached():
                             raise _ToolDispatchTimeout
-                        context = ToolContext(self.session_id, run_id, call.id,
-                                              agent_id=self.agent.agent_id if self.agent is not None else None,
-                                               workspace=self._workspace, reply_id=info.reply_id,
-                                               feishu_contact_refs=MappingProxyType(contact_refs),
-                                              declare_voice_opening=declare_voice_opening
-                                              if call.name == SPEAKER_STATUS else None)
-                        scheduled[call.id] = loop.create_task(run_tool(call, context))
+                        if not wait_for_text:
+                            schedule_tool(call)
 
         async def read_model() -> bool:
             nonlocal diagnostics, input_tokens, output_parts, read_deadline, round_deadline
@@ -870,6 +954,26 @@ class Runtime:
                     summary_deadline = read_deadline
                     loop.call_soon(prepare_summary)
 
+            def arm_quick_reply() -> None:
+                nonlocal projected_humans_through
+                if quick_reply is None or self._unseen_human_span is None:
+                    return
+                # 摘要覆盖是裁剪，不是这些原始消息获得了模型响应。
+                if assembled.summary is not None:
+                    discard_unseen_humans_through(assembled.summary.covers_through)
+                span = self._unseen_human_span
+                if span is None:
+                    return
+                first, last = span
+                for block in reversed(assembled.blocks):
+                    if block.end_id < first:
+                        break
+                    if block.end_id <= last and any(map(_is_human_message, block.messages)):
+                        # 首读前开启本 Run 门禁；失败重试复用它，确认模型响应后才消费有效输入。
+                        quick_reply.pending = True
+                        projected_humans_through = block.end_id
+                        break
+
             async with model_deadline_at(loop.time() + self._settings.model_timeout, stop_stream) as read_deadline:
                 assembled = await prepared.assemble(self._workspace)
                 request = assembled.messages(project=project_input if fresh_inputs else None)
@@ -879,6 +983,7 @@ class Runtime:
                     return False
                 if read_deadline.expired():
                     raise TimeoutError
+                arm_quick_reply()
                 if not retry_model:
                     result = await read_attempt(request, schedule_summary)
                     if isinstance(result, ModelError):
@@ -972,7 +1077,6 @@ class Runtime:
                     _LOG.debug("model retry finished; run=%s reply=%s attempts=%d result=%s",
                                run_id, info.reply_id, attempt, "complete" if model_complete else outcome)
 
-        model_task: asyncio.Task[bool] | None = None
         interrupted_locally = False
 
         def supersede_model() -> None:
@@ -1050,7 +1154,7 @@ class Runtime:
 
             generated = "".join(text)
             _LOG.debug("model request finished; reply=%s status=%s input_tokens=%s output_chars=%d tools=%d elapsed_ms=%.0f",
-                       info.reply_id, model_status, input_tokens, len(generated), len(scheduled),
+                       info.reply_id, model_status, input_tokens, len(generated), len(scheduled) + len(deferred),
                        (loop.time() - info.started_at) * 1000)
             # 工具结果各自写入；汇合后提交确认正文和投递结算。
             receipt = await self._delivery_result(reply, delivery, generated, idle_timeout=idle_timeout)
@@ -1060,7 +1164,7 @@ class Runtime:
             played_opening = (voice_opening if model_status == "complete" and reply.voice_delivery
                               and receipt is not None and receipt.status == DeliveryStatus.FULL
                               and receipt.confirmed.strip() else None)
-            if played_opening is not None and not scheduled:
+            if played_opening is not None and not (scheduled or deferred):
                 played_opening.confirm()
             voice_incomplete = (reply.voice_delivery and receipt is not None
                                 and receipt.status != DeliveryStatus.FULL)
@@ -1073,6 +1177,7 @@ class Runtime:
                 self._restart_from = max(covered + 1, min(prepared.run_start.message_id, prepared.protected_from))
             round_complete = model_status == "complete" and not voice_incomplete
             end_run_allowed.set_result(round_complete)
+            flush_deferred(rejection=_REPLY_REQUIRED if round_complete else TOOL_CANCELLED)
 
             # 内部会话不经过用户投递，只保留完整模型正文。
             generated_text = generated if not has_user_channel and model_status == "complete" else ""

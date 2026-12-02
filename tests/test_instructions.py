@@ -54,12 +54,15 @@ class _RoleFiles:
         self.agents.mkdir(parents=True)
         (self.workdir / "AGENTS.md").write_text("排除旧指令", encoding="utf-8")
 
-    def write_role(self, role, body, *, tools=(), description=None, singleton=None, newline="\n"):
+    def write_role(self, role, body, *, tools=(), description=None, singleton=None,
+                   quick_reply_mode=None, newline="\n"):
         lines = ["+++", f"tools = {json.dumps(tools)}", 'model_id = "chat"']
         if description is not None:
             lines.append(f"description = {json.dumps(description, ensure_ascii=False)}")
         if singleton is not None:
             lines.append(f"singleton = {json.dumps(singleton)}")
+        if quick_reply_mode is not None:
+            lines.append(f"quick_reply_mode = {json.dumps(quick_reply_mode)}")
         lines.extend(("+++", ""))
         path = self.agents / f"{role}.md"
         path.write_bytes((newline.join(lines) + body).encode("utf-8"))
@@ -102,6 +105,27 @@ class RoleFileTests(_RoleFiles, unittest.TestCase):
         self.write_role("review", "子角色", description="审阅")
         roles = load_roles(self.workdir)
         self.assertEqual((roles["main"].tools, roles["review"].tools), (("end_run",), ()))
+
+    def test_quick_reply_mode_defaults_to_false_and_accepts_role_booleans(self):
+        self.write_role("main", "主角色", tools=("end_run",))
+        self.write_role("review", "子角色", description="审阅", tools=("end_run",), quick_reply_mode=True)
+        self.write_role("default", "子角色", description="默认", quick_reply_mode=False)
+        self.assertEqual({name: role.quick_reply_mode for name, role in load_roles(self.workdir).items()},
+                         {"main": False, "review": True, "default": False})
+        self.write_role("main", "主角色", tools=("end_run",), quick_reply_mode=True)
+        self.assertTrue(load_roles(self.workdir)["main"].quick_reply_mode)
+        for invalid in (1, 0, "true", []):
+            with self.subTest(invalid=invalid):
+                self.write_role("main", "主角色", tools=("end_run",), quick_reply_mode=invalid)
+                self.assert_config_error("quick_reply_mode 必须为布尔值", name="agents/main.md")
+
+    def test_quick_reply_mode_requires_end_run_in_same_role_at_startup(self):
+        for role in ("main", "review"):
+            with self.subTest(role=role):
+                self.write_role("main", "主角色", tools=("end_run",), quick_reply_mode=True)
+                self.write_role(role, "缺少结束工具", description="描述", quick_reply_mode=True)
+                self.assert_config_error("quick_reply_mode 启用时必须在 tools 中声明 end_run",
+                                         name=f"agents/{role}.md")
 
     def test_removed_end_tool_stops_startup_before_database_and_network(self):
         settings = Settings(feishu=FeishuSettings(), log_level="CRITICAL")

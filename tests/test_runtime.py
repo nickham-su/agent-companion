@@ -8,10 +8,10 @@ from unittest.mock import patch
 from agent_companion.config import RuntimeSettings
 from agent_companion.images import save_image
 from agent_companion.models.deepseek import MODEL_NAME, DeepSeek, _replay_key, build_request
-from agent_companion.protocol import (AssistantPartsReady, DeliveryStatus, Message, MessageDelivery, ModelClosing, ModelError,
+from agent_companion.protocol import (AssistantPartsReady, AsyncToolResult, DeliveryStatus, Message, MessageDelivery, ModelClosing, ModelError,
                                       PrivateData, Reasoning, Receipt,
                                       ReplyDelivery, Text, TextDelta, ToolCall,
-                                      ToolReady, ToolSpec)
+                                      ToolReady, ToolSpec, UserSource)
 from agent_companion.runtime.context import PreparedContext
 from agent_companion.runtime.end_run import END_RUN_TOOL, END_RUN_TOOL_NAME
 from agent_companion.runtime.engine import Runtime
@@ -68,6 +68,391 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
     async def idle(self, runtime):
         await asyncio.wait_for(runtime.wait_idle(), 2)
         self.assertIsNone(runtime.last_failure)
+
+    def test_quick_reply_mode_requires_end_run_in_direct_runtime(self):
+        with self.assertRaisesRegex(ValueError, "quick_reply_mode.*end_run"):
+            self.setup_runtime(ScriptModel(), Channel(), quick_reply_mode=True)
+
+    async def test_quick_reply_mode_blocks_until_nonblank_body_even_across_rounds(self):
+        executed = []
+
+        async def tool(args, context):
+            executed.append(context.call_id)
+            return "done"
+
+        async def end(args, context):
+            executed.append(context.call_id)
+            return await END_RUN_TOOL.handler(args, context)
+
+        blocked_end = replace(END_RUN_CALL, id="blocked-end")
+        second = replace(CALL, id="blocked-again")
+        allowed = replace(CALL, id="allowed")
+        private = Reasoning(PrivateData(bytes(16), b"not visible text"))
+
+        class ClosingModel(ScriptModel):
+            def stream(self, messages, tools, *, thinking, instructions=None):
+                # 将原流交给 Runtime，避免脚本包装器把关闭异常留到生成器回收时才抛出。
+                self.requests.append((list(messages), tools, thinking))
+                return next(self.scripts)()
+
+        async def complete_before_cleanup_failure():
+            try:
+                yield ToolReady(second)
+                yield ModelClosing(complete=True)
+            finally:
+                raise ModelError("transport_close_timeout")
+
+        model = ClosingModel(
+            events(),
+            events(ToolReady(blocked_end), ToolReady(CALL), TextDelta(" \t\n"),
+                   AssistantPartsReady((private, blocked_end, CALL, Text(" \t\n")))),
+            complete_before_cleanup_failure,
+            events(TextDelta("正在处理")),
+            events(ToolReady(allowed), ToolReady(END_RUN_CALL)),
+        )
+        channel = Channel()
+        runtime, history = self.setup_runtime(model, channel, quick_reply_mode=True,
+                                              tools=Tools([replace(END_RUN_TOOL, handler=end), Tool(SPEC, tool)]))
+        runtime.submit_messages([MessageDelivery(Message("user", "请求"), "trigger")])
+        with self.assertLogs("agent_companion.runtime.engine", level="WARNING") as logs:
+            await self.idle(runtime)
+        self.assertIn("model cleanup failed (transport_close_timeout)", "\n".join(logs.output))
+
+        outcomes = history.outcomes("main")
+        self.assertEqual(len(outcomes), 5)
+        self.assertEqual(len({outcome.run_id for outcome in outcomes}), 1)
+        self.assertEqual(executed, [allowed.id, END_RUN_CALL.id])
+        self.assertEqual([text for _, text in channel.replies], ["正在处理"])
+        rejected = {"error": "reply_required", "message": "必须先回应用户再调用工具"}
+        for request_index, ids in ((2, [blocked_end.id, CALL.id]), (3, [second.id])):
+            assistant = model.requests[request_index][0][-1]
+            self.assertEqual(assistant.text, "")
+            self.assertEqual([(call.id, json.loads(call.result)) for call in assistant.tool_calls],
+                             [(call_id, rejected) for call_id in ids])
+
+    async def test_quick_reply_mode_preserves_serial_tool_order_across_text_frame(self):
+        executed = []
+
+        async def tool(args, context):
+            executed.append(context.call_id)
+            return "done"
+
+        second = replace(CALL, id="second")
+        third = replace(CALL, id="third")
+
+        async def stream():
+            yield ToolReady(CALL)
+            await asyncio.sleep(0)  # 让第一个工具先进入等待状态。
+            self.assertEqual(executed, [])
+            yield ToolReady(second)  # 第二个调用和正文同步到达，不能抢锁。
+            yield TextDelta("正在处理")
+            yield ToolReady(third)  # 门禁解除后的新调用也不能插队。
+            yield ToolReady(END_RUN_CALL)
+
+        runtime, _ = self.setup_runtime(ScriptModel(stream), Channel(), quick_reply_mode=True,
+                                        tools=Tools([END_RUN_TOOL, Tool(SPEC, tool, serial_per_request=True)]))
+        runtime.submit_messages([MessageDelivery(Message("user", "请求"), "trigger")])
+        await self.idle(runtime)
+        self.assertEqual(executed, [CALL.id, second.id, third.id])
+
+    async def test_quick_reply_mode_skips_deferred_tool_if_model_times_out_before_task_runs(self):
+        loop = asyncio.get_running_loop()
+        now, offset = loop.time, 0
+        executed = []
+        immediate = replace(CALL, id="post-text")
+
+        async def tool(args, context):
+            executed.append(context.call_id)
+            return "done"
+
+        async def stream():
+            nonlocal offset
+            yield ToolReady(CALL)
+            await asyncio.sleep(0)
+            yield TextDelta("正在处理")
+            yield ToolReady(immediate)
+            offset = .75  # 正文到达后不让出事件循环，读取 EOF 时已超时。
+
+        runtime, history = self.setup_runtime(ScriptModel(stream), Channel(), quick_reply_mode=True,
+                                              tools=Tools([END_RUN_TOOL, Tool(SPEC, tool)]))
+        with (patch.object(loop, "time", lambda: now() + offset),
+              patch("agent_companion.runtime.engine._MODEL_RETRY_BUDGET", .5)):
+            runtime.submit_messages([MessageDelivery(Message("user", "请求"), "trigger")])
+            await asyncio.wait_for(runtime.wait_idle(), 2)
+
+        self.assertEqual(runtime.last_failure, "model_timeout")
+        self.assertEqual(executed, [immediate.id])  # 未因门禁等待的合法派发不改变。
+        calls = history.read_after("main")[-1].message.tool_calls
+        self.assertEqual([(call.id, call.result) for call in calls],
+                         [(CALL.id, '{"error":"tool_cancelled"}'), (immediate.id, "done")])
+
+    async def test_quick_reply_mode_rechecks_delayed_serial_tool_at_lock_entry(self):
+        for complete in (False, True):
+            with self.subTest(complete=complete):
+                loop = asyncio.get_running_loop()
+                now, offset = loop.time, 0
+                first_started, release = asyncio.Event(), asyncio.Event()
+                executed = []
+                second = replace(CALL, id="second")
+
+                async def tool(args, context):
+                    executed.append(context.call_id)
+                    if context.call_id == CALL.id:
+                        first_started.set()
+                        await release.wait()
+                    return "done"
+
+                def expire_and_release():
+                    nonlocal offset
+                    offset = .75
+                    release.set()
+
+                async def stream():
+                    yield ToolReady(CALL)
+                    yield ToolReady(second)
+                    yield TextDelta("正在处理")
+                    if complete:
+                        yield ToolReady(END_RUN_CALL)
+                    await first_started.wait()
+                    if complete:
+                        loop.call_soon(expire_and_release)  # 正常 EOF 后才越过原截止。
+                    else:
+                        expire_and_release()  # 第二个调用排在锁后，EOF 前越过截止。
+
+                runtime, history = self.setup_runtime(
+                    ScriptModel(stream), Channel(), quick_reply_mode=True,
+                    tools=Tools([END_RUN_TOOL, Tool(SPEC, tool, serial_per_request=True)]))
+                with (patch.object(loop, "time", lambda: now() + offset),
+                      patch("agent_companion.runtime.engine._MODEL_RETRY_BUDGET", .5)):
+                    runtime.submit_messages([MessageDelivery(Message("user", "请求"), "trigger")])
+                    await asyncio.wait_for(runtime.wait_idle(), 2)
+
+                self.assertEqual(runtime.last_failure, None if complete else "model_timeout")
+                self.assertEqual(executed, [CALL.id, second.id] if complete else [CALL.id])
+                result = history.read_after("main")[-1].message.tool_calls[1].result
+                self.assertEqual(result, "done" if complete else '{"error":"tool_cancelled"}')
+
+    async def test_quick_reply_mode_handles_either_frame_order_without_waiting_for_end_or_receipt(self):
+        for tool_first in (False, True):
+            with self.subTest(tool_first=tool_first):
+                started, published = asyncio.Event(), asyncio.Event()
+
+                async def tool(args, context):
+                    started.set()
+                    return "done"
+
+                class StreamingChannel(Channel):
+                    async def deliver(self, reply):
+                        prefix = await anext(reply)
+                        published.set()
+                        text = prefix + "".join([part async for part in reply])
+                        self.replies.append((reply.info, text))
+                        return Receipt(reply.info.reply_id, DeliveryStatus.FULL, text)
+
+                async def stream():
+                    if tool_first:
+                        yield ToolReady(CALL)
+                        await asyncio.sleep(0)
+                        self.assertFalse(started.is_set())
+                    yield TextDelta("马上处理")
+                    if not tool_first:
+                        yield ToolReady(CALL)
+                    await published.wait()
+                    await started.wait()  # 工具不能等模型终态或通道回执。
+                    yield ToolReady(END_RUN_CALL)
+
+                channel = StreamingChannel()
+                model = ScriptModel(stream)
+                runtime, _ = self.setup_runtime(model, channel, quick_reply_mode=True,
+                                                tools=Tools([END_RUN_TOOL, Tool(SPEC, tool)]))
+                runtime.submit_messages([MessageDelivery(Message("user", "请求"), "trigger")])
+                await self.idle(runtime)
+                self.assertEqual([text for _, text in channel.replies], ["马上处理"])
+
+    async def test_quick_reply_mode_rearms_for_new_user_input_in_same_run(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def tool(args, context):
+            started.set()
+            await release.wait()
+            return "done"
+
+        model = ScriptModel(events(TextDelta("已收到第一个请求"), ToolReady(CALL)),
+                            events(ToolReady(replace(END_RUN_CALL, id="too-early"))),
+                            events(TextDelta("已收到第二个请求"), ToolReady(END_RUN_CALL)))
+        channel = Channel()
+        runtime, history = self.setup_runtime(model, channel, quick_reply_mode=True,
+                                              tools=Tools([END_RUN_TOOL, Tool(SPEC, tool)]))
+        runtime.submit_messages([MessageDelivery(Message("user", "第一个请求"), "trigger")])
+        await asyncio.wait_for(started.wait(), 2)
+        runtime.submit_messages([MessageDelivery(Message("user", "第二个请求"), "trigger")])
+        release.set()
+        await self.idle(runtime)
+
+        self.assertEqual(model.requests[1][0][-1], Message("user", "第二个请求"))
+        self.assertEqual(json.loads(model.requests[2][0][-1].tool_calls[0].result)["message"],
+                         "必须先回应用户再调用工具")
+        outcomes = history.outcomes("main")
+        self.assertEqual((len(outcomes), len({outcome.run_id for outcome in outcomes})), (3, 1))
+        self.assertEqual([text for _, text in channel.replies], ["已收到第一个请求", "已收到第二个请求"])
+
+    async def test_quick_reply_mode_allows_other_inputs_and_default_keeps_immediate_dispatch(self):
+        human = Message("user", "真实输入")
+        internal = Message("user", "内部输入", source=UserSource("internal"))
+        envelope = Message("async_tool_result", async_result=AsyncToolResult("future_tool", {}, text="异步工具结果"))
+        for deliveries, mode in (
+                ((MessageDelivery(human, "trigger"),), False),
+                ((MessageDelivery(internal, "trigger"),), True),
+                ((MessageDelivery(envelope, "trigger"),), True),
+                ((), True)):
+            with self.subTest(mode=mode, kinds=[delivery.message.kind for delivery in deliveries]):
+                started = asyncio.Event()
+
+                async def tool(args, context):
+                    started.set()
+                    return "done"
+
+                async def stream():
+                    yield ToolReady(CALL)
+                    await started.wait()  # 不相关的输入不得让工具等到终态。
+                    yield ToolReady(END_RUN_CALL)
+
+                model = ScriptModel(stream)
+                options = {"quick_reply_mode": True} if mode else {}
+                runtime, history = self.setup_runtime(model, Channel(), tools=Tools([END_RUN_TOOL, Tool(SPEC, tool)]),
+                                                      **options)
+                history.append("main", [Message("user", "旧的用户输入")])
+                if deliveries:
+                    runtime.submit_messages(deliveries)
+                else:
+                    runtime.trigger_run()
+                await self.idle(runtime)
+                self.assertTrue(started.is_set())
+                self.assertEqual(len(model.requests), 1)
+
+    async def test_quick_reply_mode_arms_when_recorded_human_first_enters_model(self):
+        for wake in ("same-batch", "async-input", "no-message"):
+            with self.subTest(wake=wake):
+                human = Message("user", "仅录入的真人消息")
+                record = MessageDelivery(human, "record")
+                notice = MessageDelivery(Message("async_tool_result", async_result=AsyncToolResult("generic", {})),
+                                         "trigger")
+                rejected = replace(END_RUN_CALL, id="rejected")
+                model = ScriptModel(events(ToolReady(rejected)),
+                                    events(TextDelta("看到了"), ToolReady(END_RUN_CALL)),
+                                    events(ToolReady(replace(END_RUN_CALL, id="finish-later"))))
+                runtime, history = self.setup_runtime(model, Channel(), quick_reply_mode=True,
+                                                      tools=Tools([END_RUN_TOOL]))
+                if wake == "same-batch":
+                    runtime.submit_messages([record, notice])
+                else:
+                    runtime.submit_messages([record])
+                    await self.idle(runtime)
+                    self.assertEqual(model.requests, [])  # record 本身不唤醒。
+                    if wake == "async-input":
+                        runtime.submit_messages([notice])
+                    else:
+                        runtime.trigger_run()
+                await self.idle(runtime)
+
+                self.assertIn(human, model.requests[0][0])
+                self.assertEqual(json.loads(model.requests[1][0][-1].tool_calls[0].result)["error"],
+                                 "reply_required")
+                runtime.submit_messages([notice])
+                await self.idle(runtime)
+                self.assertIn(human, model.requests[2][0])  # 作为历史再次出现，但不会重复开启门禁。
+                self.assertEqual(len(history.outcomes("main")), 3)
+                self.assertEqual(json.loads(history.read_after("main")[-1].message.tool_calls[0].result),
+                                 {"status": "accepted"})
+
+    async def test_quick_reply_mode_does_not_arm_for_input_only_in_summary(self):
+        human = Message("user", "摘要覆盖的真人消息")
+        model = ScriptModel(events(ToolReady(END_RUN_CALL)))
+        runtime, history = self.setup_runtime(model, Channel(), quick_reply_mode=True, tools=Tools([END_RUN_TOOL]))
+        runtime.submit_messages([MessageDelivery(human, "record")])
+        await self.idle(runtime)
+        self.assertEqual(model.requests, [])
+        covered, = history.read_after("main")
+        history.save_summary("main", Summary(covered.message_id, "摘要内容"))
+        runtime.trigger_run()
+        await self.idle(runtime)
+
+        self.assertEqual(model.requests[0][0], [Message("compaction_summary", "摘要内容")])
+        self.assertEqual(json.loads(history.read_after("main")[-1].message.tool_calls[0].result),
+                         {"status": "accepted"})
+
+    async def test_quick_reply_mode_keeps_fresh_input_through_preemption_and_retry(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        assemble = PreparedContext.assemble
+
+        async def hold_first(prepared, workspace):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+            return await assemble(prepared, workspace)
+
+        async def transport_failed():
+            raise ModelError("transport_error")
+            yield
+
+        human = Message("user", "尚未入模的真人消息")
+        rejected = replace(END_RUN_CALL, id="rejected")
+        model = ScriptModel(transport_failed, events(ToolReady(rejected)),
+                            events(TextDelta("看到了"), ToolReady(END_RUN_CALL)))
+        runtime, history = self.setup_runtime(model, Channel(), quick_reply_mode=True, tools=Tools([END_RUN_TOOL]))
+        runtime.submit_messages([MessageDelivery(human, "record")])
+        await self.idle(runtime)
+        with (patch.object(PreparedContext, "assemble", hold_first),
+              patch("agent_companion.runtime.engine._MODEL_RETRY_INITIAL_DELAY", 0)):
+            runtime.trigger_run()
+            await asyncio.wait_for(started.wait(), 2)
+            runtime.submit_messages([MessageDelivery(Message("state_event", "非用户唤醒"), "trigger")])
+            release.set()
+            await self.idle(runtime)
+
+        self.assertEqual(len(model.requests), 3)
+        self.assertEqual(model.requests[0][0], model.requests[1][0])
+        self.assertIn(human, model.requests[0][0])
+        self.assertEqual(json.loads(model.requests[2][0][-1].tool_calls[0].result)["error"], "reply_required")
+        self.assertEqual(len(history.outcomes("main")), 2)
+
+    async def test_quick_reply_mode_does_not_start_waiting_tools_on_timeout_failure_or_interruption(self):
+        for terminal in ("model_timeout", "model_failed", "model_interrupted"):
+            with self.subTest(terminal=terminal):
+                now_waiting, released = asyncio.Event(), asyncio.Event()
+                executed = []
+
+                async def tool(args, context):
+                    executed.append(context.call_id)
+                    return "should not run"
+
+                async def incomplete():
+                    yield ToolReady(CALL)
+                    now_waiting.set()
+                    if terminal == "model_failed":
+                        await released.wait()
+                        raise ModelError("truncated_stream")
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        yield TextDelta("取消后迟到的正文")
+                        raise
+
+                model = ScriptModel(incomplete, events(TextDelta("新回复"), ToolReady(END_RUN_CALL)))
+                channel = Channel()
+                runtime, history = self.setup_runtime(model, channel, quick_reply_mode=True,
+                                                      tools=Tools([END_RUN_TOOL, Tool(SPEC, tool)]),
+                                                      settings=RuntimeSettings(model_idle_timeout=.05))
+                runtime.submit_messages([MessageDelivery(Message("user", "旧输入"), "trigger")])
+                await asyncio.wait_for(now_waiting.wait(), 2)
+                runtime.submit_messages([MessageDelivery(Message("user", "新输入"), "trigger",
+                                                         voice_transcript=terminal == "model_interrupted")])
+                released.set()
+                await self.idle(runtime)
+                self.assertEqual([outcome.model_status for outcome in history.outcomes("main")], [terminal, "complete"])
+                self.assertEqual(executed, [])
+                self.assertEqual([text for _, text in channel.replies], ["新回复"])
+                self.assertEqual(json.loads(model.requests[1][0][1].tool_calls[0].result), {"error": "tool_cancelled"})
 
     async def test_end_run_settles_batch_at_round_limit_and_leaves_input_for_new_run(self):
         started, release = asyncio.Event(), asyncio.Event()

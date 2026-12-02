@@ -8,7 +8,7 @@ import logging
 from sqlite3 import Error as SQLiteError
 from typing import Any
 
-from ..config import RuntimeSettings
+from ..config import ConfigError, RuntimeSettings
 from ..protocol import AgentReply, Channel, DelegatedInput, Message, MessageDelivery, Model, ToolSpec
 from ..session_scheduler import SessionScheduler, SessionSchedulers
 from ..storage.sqlite import Agent, AgentRoleUnavailable, History, SingletonAgentConflict
@@ -44,6 +44,13 @@ class AgentRole:
     description: str = ""
     model_id: str | None = None  # 内置/替身角色可不引用生产档案。
     singleton: bool = False
+    quick_reply_mode: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.quick_reply_mode, bool):
+            raise ConfigError("quick_reply_mode 必须为布尔值 true 或 false")
+        if self.quick_reply_mode and END_RUN_TOOL_NAME not in self.tools:
+            raise ConfigError("quick_reply_mode 启用时必须在 tools 中声明 end_run")
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,7 +181,7 @@ class AgentTree:
             model = self._models[agent.role_id]
             runtime = Runtime(agent.session_id, self._history, model.model, channel, tools=tools,
                               settings=model.settings, thinking=model.thinking, model_origin=model.origin,
-                              instructions=role.instructions,
+                              instructions=role.instructions, quick_reply_mode=role.quick_reply_mode,
                               retry_sqlite_locks=self._retry_sqlite_locks, compactions=self._compactions,
                               workspace=self._workspace, agent=agent,
                               reply_to_parent=reply_to_parent if parent_id is not None else None)
