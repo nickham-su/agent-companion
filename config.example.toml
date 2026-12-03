@@ -99,7 +99,7 @@ voice_id = "longanhuan_v3.1"  # 示例配对；也可将两项同时改为 cosyv
 # 飞书 CLI 需用户身份、search:message 及批量取正文/下载/发消息权限。
 # [feishu]
 # mode = "text"  # 默认 text；voice 保留文字，并自动接听符合条件的飞书来电
-# voice_text_copy = true  # 仅 voice：已确认并入库的正文另发到原对端私聊
+# voice_text_copy = true  # 仅 voice：生成完立即发全文，未生成完则只发已确认并入库的部分
 # cli = "lark-cli"
 # cli_timeout = 20  # 单次飞书 CLI 调用时限（秒）
 

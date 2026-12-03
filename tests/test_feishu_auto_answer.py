@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager, closing, suppress
+from contextlib import aclosing, asynccontextmanager, closing, suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -20,7 +20,7 @@ from agent_companion.config import ASRSettings, FeishuSettings, MiniMaxConnectio
 from agent_companion.feishu_calls import IncomingCalls
 from agent_companion.feishu_private import _Route
 from agent_companion.protocol import (ChannelUser, DeliveryStatus, Message, MessageDelivery,
-                                      TextDelta, ToolCall, ToolReady, UserSource)
+                                      ModelClosing, TextDelta, ToolCall, ToolReady, UserSource)
 from agent_companion.runtime.send_text import SEND_TEXT_TOOL_NAME
 from agent_companion.runtime.subtasks import DELEGATE_TOOL_NAME, demo_roles
 from agent_companion.session_scheduler import SessionSchedulers
@@ -357,8 +357,9 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
                 if messages[-1].kind == "state_event" and messages[-1].text.startswith("通话已接通 - "):
                     return
                 messages = [message for message in messages if message.kind != "state_event"]
-            async for event in stream(messages, tools, thinking=thinking, instructions=instructions):
-                yield event
+            async with aclosing(stream(messages, tools, thinking=thinking, instructions=instructions)) as events:
+                async for event in events:
+                    yield event
 
         tts = _TTS() if tts is None else tts
         settings = Settings(feishu=FeishuSettings(mode="voice", voice_text_copy=copy),
@@ -547,6 +548,7 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
             ]]}}]})
             self.assertEqual(agents.call_count, 1)
             self.assertEqual(self.runner.lookups, 1)
+            await _eventually(lambda: len(_reply_deliveries(history, _session(sender))) == 2)
             self.assertEqual([message.content for message in _conversation_lines(history, _session(sender))],
                              ["测试语音1", "测试语音1。", "通话中发文字", "通话中发文字。"])
 
@@ -1011,8 +1013,72 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
             await _eventually(lambda: self.runner.sent[_SENDERS[0]] == ["已播放的旧句。", "测试语音2。"])
             self.assertEqual(agents.call_count, 1)
             self.assertIn("已播放的旧句。", new_model_inputs)
+            await _eventually(lambda: len(_reply_deliveries(history, _session(sender))) == 2)
             self.assertEqual([message.content for message in _conversation_lines(history, _session(sender))],
                              ["测试语音1", "已播放的旧句。", "测试语音2", "测试语音2。"])
+
+    async def test_voice_text_copy_uses_model_completion_without_waiting_for_playback(self):
+        sender = _SENDERS[0]
+        session = _session(sender)
+        first, tail = "已生成的首句。", "还没播出的尾句。"
+        for case in ("full", "closing", "interrupted", "unconfirmed", "disabled"):
+            with self.subTest(case=case):
+                self.setUp()
+                tts = _TTS()
+                asr = _ASR(block=True)
+                closing, release_close = asyncio.Event(), asyncio.Event()
+
+                class Model:
+                    async def stream(self, messages, tools, *, thinking, instructions=None):
+                        yield TextDelta(first)
+                        yield TextDelta(tail)
+                        if case == "closing":
+                            try:
+                                yield ModelClosing(complete=True)
+                            finally:
+                                closing.set()
+                                await release_close.wait()
+                        elif case in ("interrupted", "unconfirmed"):
+                            await asyncio.Future()
+
+                async with (self._pause_follow() as (bindings, _),
+                            self._serve(Model(), tts=tts, make_asr=lambda _: asr,
+                                        copy=case != "disabled") as (history, _)):
+                    await self._ring_connect(sender, 1, 1)
+                    binding = await asyncio.wait_for(bindings.get(), 2)
+                    device = self.devices[0]
+                    self._text(0, "合成输入")
+                    try:
+                        if case == "closing":
+                            await asyncio.wait_for(closing.wait(), 2)
+                        await _eventually(lambda: bool(tts.calls))
+                        if case in ("full", "closing"):
+                            await _eventually(lambda: self.runner.sent[sender] == [first + tail])
+                        else:
+                            self.assertEqual(self.runner.sent[sender], [])
+                        self.assertEqual(_reply_deliveries(history, session), [])
+                    finally:
+                        release_close.set()
+
+                    if case in ("full", "disabled"):
+                        await _eventually(lambda: len(tts.calls) == 2)
+                        self.assertEqual(device.pull(8), _A * 8)
+                        status, saved = DeliveryStatus.FULL, first + tail
+                    else:
+                        if case != "unconfirmed":
+                            self.assertEqual(device.pull(4), _A * 4)
+                        _talk(device)
+                        await asyncio.wait_for(asr.called.wait(), 2)  # 暂停转写，避免触发下一条回复。
+                        status, saved = ((DeliveryStatus.ZERO, "") if case == "unconfirmed"
+                                         else (DeliveryStatus.PARTIAL, first))
+
+                    await asyncio.wait_for(binding._peer._agent[0].wait_idle(), 2)
+                    outcome, = _reply_deliveries(history, session)
+                    self.assertEqual(outcome.delivery_status, status)
+                    expected_history = (Message("assistant", saved),) if saved else ()
+                    self.assertEqual(_conversation_lines(history, session)[1:], expected_history)
+                    copies = {"full": [first + tail], "closing": [first + tail], "interrupted": [first]}
+                    self.assertEqual(self.runner.sent[sender], copies.get(case, []))
 
     async def test_hangup_before_first_handoff_keeps_running_model_and_delivers_full_text(self):
         started, resume, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -1171,6 +1237,8 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
                 await _eventually(lambda: any(self.devices[0].pull(32)))
                 await _eventually(lambda: self.runner.sent[_SENDERS[0]] == ["新话轮。"])
                 self.assertEqual(tts.calls, [("新话轮。", 16000)])
+                await _eventually(lambda: any(row.delivery_status == DeliveryStatus.FULL
+                                              for row in _reply_deliveries(history, session)))
                 self.assertEqual([message.kind for message in _conversation_lines(history, session)],
                                  ["user", "user", "assistant"])
                 second = history.outcomes(session)[-1]
@@ -1370,7 +1438,7 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(binding.closed)  # 轮询已暂停，只有启动资格检查能发现窗口消失。
                     self.assertEqual(model.calls, [("最初输入",)])
                     self.assertEqual(len(_reply_deliveries(history, _session(_SENDERS[0]))), 1)
-                    self.assertFalse(self.runner.sent.get(_SENDERS[0]))
+                    self.assertEqual(self.runner.sent[_SENDERS[0]], ["最初输入。"])
 
     async def test_feishu_and_internal_input_wait_for_last_transcript_in_fifo_order(self):
         sender = _SENDERS[0]
@@ -1435,6 +1503,7 @@ class IncomingCallTests(unittest.IsolatedAsyncioTestCase):
                 await _eventually(lambda: any(self.devices[1].pull(32)))
                 await _eventually(lambda: self.runner.sent[_SENDERS[0]] == ["挂断前补充。", "新通转写。"])
                 self.assertEqual(model.calls[-1], ("挂断前补充", "新通补充", "新通转写"))
+                await _eventually(lambda: len(_reply_deliveries(history, session)) == 2)
                 self.assertEqual([row.message for row in history.tail(session, 4)],
                                  [Message("user", "新通补充"), late_message, Message("user", "新通转写"),
                                   Message("assistant", "新通转写。")])

@@ -494,6 +494,8 @@ class ReplyDelivery:
     after_commit: Callable[[ReplyInfo, str], None] | None = None
     # 全文交接仅确认完整模型文字；实际发送由 after_commit 调度。
     require_complete_model: bool = False
+    # 可提前调度全文副本；使用后不再走 after_commit 补发同一回复。
+    on_model_complete: Callable[[ReplyInfo, str], None] | None = None
 
 
 @runtime_checkable

@@ -398,7 +398,7 @@ class MVPIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tts.calls, [_OLD_VOICE_PREFIX, _OLD_VOICE_TAIL, _NEW_VOICE])
                 while len(transport.sends) < 6:
                     await asyncio.sleep(0.002)
-                self.assertEqual(transport.sends, [_ACCEPTED, _RETURNED, _FAILED, _UNKNOWN, prefix, _NEW_VOICE])
+                self.assertEqual(transport.sends, [_ACCEPTED, _RETURNED, _FAILED, _UNKNOWN, _OLD_VOICE, _NEW_VOICE])
                 self.assertEqual(transport.posts, [
                     {"zh_cn": {"content": [[{"tag": "text", "text": text, "style": ["bold"]}]]}}
                     for text in (_OLD_INPUT, _ASR_TEXT)
@@ -429,7 +429,7 @@ class MVPIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 while len(transport.sends) < 8:
                     await asyncio.sleep(0.002)
                 self.assertEqual(transport.sends,
-                                 [_ACCEPTED, _RETURNED, _FAILED, _UNKNOWN, prefix, _NEW_VOICE, _TEXT_REPLY, _RESTARTED])
+                                 [_ACCEPTED, _RETURNED, _FAILED, _UNKNOWN, _OLD_VOICE, _NEW_VOICE, _TEXT_REPLY, _RESTARTED])
                 messages = [row.message.content for row in history.read_after(session)]
                 self.assertEqual(messages.count(_ASR_TEXT), 1)
                 self.assertEqual(messages.count(_USER), 1)

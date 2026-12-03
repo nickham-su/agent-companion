@@ -637,6 +637,7 @@ class Runtime:
         delivery: asyncio.Task[Receipt] | None = None
         has_user_channel = self._channel is not None
         model_complete = False
+        full_copy_attempted = False
         model_task: asyncio.Task[bool] | None = None
         superseded: asyncio.Future[None] = loop.create_future()
         reply_closed = False
@@ -656,6 +657,20 @@ class Runtime:
                 if delivery is not None:
                     reply.start_delivery_wait(idle_timeout, _DELIVERY_TIMEOUT)
                 reply.close()
+
+        def queue_full_copy() -> None:
+            nonlocal full_copy_attempted
+            if full_copy_attempted or selected is None or selected.on_model_complete is None:
+                return
+            generated = "".join(text)
+            if not generated.strip():
+                return
+            # 后台副本只尝试一次；回执和历史仍独立结算。
+            full_copy_attempted = True
+            try:
+                selected.on_model_complete(info, generated)
+            except Exception:
+                _LOG.warning("background reply could not be queued; reply=%s", info.reply_id)
 
         def voice_interrupted() -> bool:
             if not reply.voice_delivery or delivery is None or not delivery.done():
@@ -791,6 +806,7 @@ class Runtime:
                             raise TimeoutError
                         if can_accept_model_events() and not (owner.cancelling() or reader.cancelling()):
                             confirm_model_response()  # 正常的空响应也确认请求；取消后的 EOF 不算。
+                            queue_full_copy()
                         model_complete = True
                         return True
                     # 即使打断信号与这一帧同时就绪，也不能发布它或启动新的工具。
@@ -815,6 +831,7 @@ class Runtime:
                             confirm_model_response()
                             disarm_model_deadlines()
                             model_complete = True
+                            queue_full_copy()
                             if has_user_channel:
                                 # 回执可先于连接关闭结算；完整投递仍等连接收尾。
                                 finish_reply_stream()
@@ -1217,9 +1234,10 @@ class Runtime:
             _LOG.debug("reply committed; reply=%s receipt=%s confirmed_chars=%d tool_results=%d elapsed_ms=%.0f",
                        info.reply_id, receipt.status if receipt else None, len(confirmed_text), sum(written) + len(results),
                        (loop.time() - info.started_at) * 1000)
-            # 外部副本与主投递状态无关，只在历史事务成功后尽力入队。
+            # 普通文字和未提前发送全文的副本，在历史事务成功后才入队。
             try:
-                if (confirmed_text and receipt is not None and selected is not None and selected.after_commit is not None
+                if (not full_copy_attempted and confirmed_text and receipt is not None
+                        and selected is not None and selected.after_commit is not None
                         and (not selected.require_complete_model or receipt.status == DeliveryStatus.FULL)):
                     selected.after_commit(info, confirmed_text)
             except Exception:

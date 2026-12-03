@@ -34,7 +34,7 @@ class CallPeer(Protocol):
     async def prepare_agent(self, *, wait_for_lock: bool = True) -> bool: ...
     def watch_call(self, stop: Callable[[], None]) -> bool: ...
     def call_started(self, stop: Callable[[], None], voice: VoiceChannel, *, check_window: Callable[[], bool],
-                     idle_timeout: float, copy_confirmed: bool, started_at: datetime) -> bool: ...
+                     idle_timeout: float, copy_text: bool, started_at: datetime) -> bool: ...
     def call_input(self, stop: Callable[[], None], text: str | None, input_active: bool | None) -> None: ...
     def call_ended(self, stop: Callable[[], None], *, ended_at: datetime | None = None) -> None: ...
 
@@ -54,9 +54,9 @@ def _require_audio(voice: VoiceChannel, device: AudioDevice) -> None:
 
 class _CallBinding:
     def __init__(self, peer: CallPeer, voice: VoiceChannel, desktop: CallDesktop, *, idle_timeout: float,
-                 copy_confirmed: bool) -> None:
+                 copy_text: bool) -> None:
         self._peer, self._voice, self._desktop = peer, voice, desktop
-        self._idle_timeout, self._copy_confirmed = idle_timeout, copy_confirmed
+        self._idle_timeout, self._copy_text = idle_timeout, copy_text
         self._window: WindowIdentity | None = None
         self.closed = False
 
@@ -69,7 +69,7 @@ class _CallBinding:
         started_at = datetime.now().astimezone()
         self._window = window  # 提交接通事件之前，语音回复所用的窗口也必须已经可检查。
         if not self._peer.call_started(self.stop, self._voice, check_window=self.check_window,
-                                       idle_timeout=self._idle_timeout, copy_confirmed=self._copy_confirmed,
+                                       idle_timeout=self._idle_timeout, copy_text=self._copy_text,
                                        started_at=started_at):
             self._window = None
             return False
@@ -121,10 +121,10 @@ class _CallBinding:
 
 class IncomingCalls:
     def __init__(self, desktop: CallDesktop, discovery: FeishuDiscovery, voice_factory: VoiceFactory, *,
-                 account: ChannelUser, idle_timeout: float, copy_confirmed: bool) -> None:
+                 account: ChannelUser, idle_timeout: float, copy_text: bool) -> None:
         self._desktop, self._discovery, self._voice_factory = desktop, discovery, voice_factory
         self._account = account
-        self._idle_timeout, self._copy_confirmed = idle_timeout, copy_confirmed
+        self._idle_timeout, self._copy_text = idle_timeout, copy_text
 
     async def run(self, resolve: Callable[[ChannelUser], CallPeer | None]) -> None:
         desktop_error: str | None = None
@@ -210,7 +210,7 @@ class IncomingCalls:
                         _LOG.debug("Feishu auto-answer skipped: user session not ready")
                         return
                     binding = _CallBinding(peer, voice, self._desktop, idle_timeout=self._idle_timeout,
-                                           copy_confirmed=self._copy_confirmed)
+                                           copy_text=self._copy_text)
                     if not peer.watch_call(binding.stop):
                         return
                     if (binding.closed or resolve(caller.user) is not peer or self._desktop.main_windows()):

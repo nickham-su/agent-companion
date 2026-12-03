@@ -96,14 +96,15 @@ class _Route:
         return True
 
     def call_started(self, stop: Callable[[], None], voice: VoiceChannel, *, check_window: Callable[[], bool],
-                     idle_timeout: float, copy_confirmed: bool, started_at: datetime) -> bool:
+                     idle_timeout: float, copy_text: bool, started_at: datetime) -> bool:
         scheduler = self._scheduler
         if (self._closed or self._stop_call != stop or self._select_call is not None
                 or scheduler is None or voice.failed):
             return False
 
+        enqueue_copy = self.channel.enqueue if copy_text else None
         target = ReplyDelivery(voice.deliver, idle_timeout=idle_timeout,
-                               after_commit=self.channel.enqueue if copy_confirmed else None)
+                               after_commit=enqueue_copy, on_model_complete=enqueue_copy)
 
         def select(reply: ReplyStream) -> ReplyDelivery | None:
             if voice.failed or not check_window():

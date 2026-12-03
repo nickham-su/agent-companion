@@ -363,7 +363,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                     stop, (), input_active=active), capture_enabled=False):
                 self.assertTrue(route.watch_call(stop))
                 self.assertTrue(route.call_started(stop, voice, check_window=lambda: True, idle_timeout=5,
-                                                   copy_confirmed=False, started_at=datetime.now()))
+                                                   copy_text=False, started_at=datetime.now()))
                 try:
                     yield voice
                 finally:
@@ -453,7 +453,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
             async with voice.connected(device, Mock(), capture_enabled=False):
                 self.assertTrue(route.watch_call(stop))
                 self.assertTrue(route.call_started(stop, voice, check_window=lambda: True, idle_timeout=2,
-                                                   copy_confirmed=False, started_at=datetime.now()))
+                                                   copy_text=False, started_at=datetime.now()))
                 try:
                     yield voice, device, stop
                 finally:
@@ -582,7 +582,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 async with voice.connected(_Device(), on_input, capture_enabled=False):
                     self.assertTrue(route.watch_call(stop))
                     self.assertTrue(route.call_started(stop, voice, check_window=lambda: True,
-                                                       idle_timeout=5, copy_confirmed=False, started_at=datetime.now()))
+                                                       idle_timeout=5, copy_text=False, started_at=datetime.now()))
                     with patch.object(voice._output, "interrupt", wraps=voice._output.interrupt) as interrupt:
                         _feed(voice, _BYSTANDER, 24)
                         self.assertIsNone(self.service._job)
@@ -776,7 +776,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
                     self.assertTrue(route.watch_call(stop))
                     self.assertTrue(route.call_started(stop, voice, check_window=check_window, idle_timeout=1,
-                                                       copy_confirmed=False, started_at=datetime.now()))
+                                                       copy_text=False, started_at=datetime.now()))
                     _feed(voice, _OWNER, 32)
                     await _settle(self.service)
                     self.assertFalse(checks)  # 窗口检查只发生在即将实际提交的一刻

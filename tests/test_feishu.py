@@ -350,7 +350,7 @@ print(json.dumps({"ok": True, "identity": "user", "data": {"size_bytes": peak}})
 
 
 class FeishuBackgroundDeliveryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_receipt_and_successful_send_are_logged_separately_with_content(self):
+    async def test_receipt_and_successful_send_are_logged_separately(self):
         sent, finished = [], asyncio.Event()
 
         class CLI:
@@ -381,9 +381,10 @@ class FeishuBackgroundDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(finished.wait(), 1)
 
         output = "\n".join(logs.output)
-        self.assertIn('Feishu text send confirmed; reply=first content="模拟回复。"', output)
+        send_log, = (record.getMessage() for record in logs.records if "Feishu text send confirmed" in record.getMessage())
+        self.assertIn(f"Feishu text send confirmed; reply=first chars={len(text)}", send_log)
+        self.assertNotIn(text, send_log)
         self.assertIn("Feishu text send not confirmed; reply=second", output)
-        self.assertNotIn("Feishu text send confirmed; reply=second", output)
         self.assertIn(text, output)
         self.assertNotIn(unconfirmed, output)
 

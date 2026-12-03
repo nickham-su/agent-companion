@@ -169,7 +169,7 @@ async def prepare_private_feishu(
                                                     streaming_hotwords=capabilities.streaming_hotwords)
 
                 incoming = IncomingCalls(desktop, discovery, prepare_voice, account=account,
-                                         idle_timeout=settings.voice.idle_timeout, copy_confirmed=feishu.voice_text_copy)
+                                         idle_timeout=settings.voice.idle_timeout, copy_text=feishu.voice_text_copy)
             compactions = Compactions(db)
             schedulers = SessionSchedulers()
             try:

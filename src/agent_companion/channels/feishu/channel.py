@@ -86,7 +86,7 @@ class FeishuChannel:
         return Receipt(reply.info.reply_id, DeliveryStatus.FULL, text)
 
     def enqueue(self, info: ReplyInfo, text: str) -> None:
-        """将已落库的文字正文交给发送队列，也可用于语音确认正文的副本。"""
+        """将文字回复或语音回复的文字副本交给后台发送队列。"""
         if self._closed or len(self._pending) >= _MAX_PENDING_REPLIES:
             _LOG.warning("Feishu text reply dropped (%s); reply=%s",
                          "closed" if self._closed else "queue_full", info.reply_id)
@@ -107,8 +107,8 @@ class FeishuChannel:
                     if await self._cli.send_text(text) != DeliveryStatus.FULL:
                         _LOG.warning("Feishu text send not confirmed; reply=%s", reply_id)
                     else:
-                        _LOG.debug("Feishu text send confirmed; reply=%s content=%s elapsed_ms=%.0f",
-                                   reply_id, json.dumps(text, ensure_ascii=False), (clock() - started) * 1000)
+                        _LOG.debug("Feishu text send confirmed; reply=%s chars=%d elapsed_ms=%.0f",
+                                   reply_id, len(text), (clock() - started) * 1000)
                 except Exception:
                     _LOG.warning("Feishu text send failed; reply=%s", reply_id)
         finally:
