@@ -1,0 +1,426 @@
+import asyncio
+from contextlib import asynccontextmanager, closing
+from dataclasses import replace
+from datetime import datetime
+import json
+from pathlib import Path
+from sqlite3 import OperationalError
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from agent_companion.app import private_feishu_identity, run_feishu, running_agent
+from agent_companion.channels.feishu.channel import FeishuPoller, private_session_id
+from agent_companion.channels.feishu.cli import CommandResult, FeishuDiscovery
+from agent_companion.config import FeishuSettings, Settings
+from agent_companion.protocol import ChannelUser, ToolCall
+from agent_companion.runtime.calendar_timers import SET_CALENDAR_TIMER_TOOL_NAME, CalendarTimers
+from agent_companion.runtime.subtasks import AgentRole
+from agent_companion.runtime.timers import CANCEL_TIMER_TOOL_NAME, SET_TIMER_TOOL_NAME, Timers
+from agent_companion.runtime.tools import ToolContext, Tools
+from agent_companion.storage.sqlite import History
+from test_calendar_schedule import _TZIF_V2_NO_FOOTER
+
+
+_USER = ChannelUser("ou_synthetic_timer_user")
+_OTHER = ChannelUser("ou_synthetic_timer_other")
+_ACCOUNT = ChannelUser("ou_synthetic_timer_account")
+_SESSION = private_session_id(_USER)
+_SET = SET_CALENDAR_TIMER_TOOL_NAME
+_CANCEL = CANCEL_TIMER_TOOL_NAME
+_DAILY = {"frequency": "daily", "timezone": "UTC", "times": ["09:00"]}
+
+
+class _Clock:
+    def __init__(self, value):
+        self.set(value)
+
+    def __call__(self):
+        return self.value
+
+    def set(self, value, service=None):
+        self.value = datetime.fromisoformat(value)
+        if service is not None:
+            service._wake.set()  # 模拟时钟到期，无需等待实际时间。
+
+
+async def _call(tools, name, args, session_id=_SESSION):
+    request = ToolCall("call", name, args if isinstance(args, str) else json.dumps(args))
+    return json.loads(await tools.execute(request, ToolContext(session_id, "run", request.id)))
+
+
+def _tools(service, user=_USER):
+    session_id = private_session_id(user)
+
+    async def cancel(timer_id):
+        return await service.cancel(session_id, timer_id)
+
+    interval = Timers(session_id, lambda _: True, cancel_calendar=cancel)
+    return Tools((service.tool(session_id, user), *interval.tools)), interval
+
+
+def _state(history, timer_id):
+    return tuple(history._db.execute("SELECT status, next_fire_at, fire_count FROM calendar_timers WHERE timer_id = ?",
+                                     (timer_id,)).fetchone())
+
+
+async def _until(predicate):
+    for _ in range(500):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("calendar timer condition did not become true")
+
+
+@asynccontextmanager
+async def _running(service, prepare):
+    task = asyncio.create_task(service.run(prepare))
+    try:
+        yield
+    finally:
+        service.stop()
+        await asyncio.wait_for(task, timeout=1)
+
+
+class CalendarTimersTest(unittest.IsolatedAsyncioTestCase):
+    async def test_damaged_sqlite_rows_do_not_interrupt_recovery_or_delivery(self):
+        now = _Clock("2027-01-01T01:00Z")
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            database = Path(directory, "calendar.sqlite3")
+            with closing(History(database)) as history:
+                history.ensure_main_agent(_SESSION)
+                service = CalendarTimers(history.calendar_timers, clock=now)
+                tools, _ = _tools(service)
+                good = (await _call(tools, _SET, _DAILY))["timer_id"]
+                template = history.calendar_timers.first_active()
+                missed = (await _call(tools, _SET, {"frequency": "once", "at": "2027-01-01T07:00Z"}))["timer_id"]
+                variants = {
+                    "bad-date": {"next_fire_at": "0000-01-01T06:00:00.000000+00:00"},
+                    # 按字符串排在 07:00 前，实际时点却在启动水位之后，不能清除恢复水位。
+                    "clock-offset": {"next_fire_at": "2027-01-01T06:00:00.000000-07:00"},
+                    "naive": {"next_fire_at": "2027-01-01T06:01:00"},
+                    "noncanonical": {"next_fire_at": "2027-01-01T06:02:00Z"},
+                    "bad-shape": {"rule": "{}"},
+                    "bad-times": {"rule": '{"frequency":"daily","times":[],"days":[]}'},
+                    "bad-days": {"rule": '{"frequency":"monthly","times":["09:00"],"days":[32]}'},
+                    "unknown-zone": {"zone_name": "Invalid/Calendar_Zone"},
+                    "truncated-zone": {"zone_data": b"TZif" + bytes(16)},
+                    "truncated-v2-zone": {"zone_data": _TZIF_V2_NO_FOOTER},
+                    "invalid-offset": {"zone_name": "+05:60"},
+                }
+                for suffix, overrides in variants.items():
+                    fields = {"next_fire_at": "2027-01-01T06:30:00.000000+00:00", **overrides}
+                    history.calendar_timers.create(replace(template, timer_id=f"ct-{suffix}", **fields))
+
+            now.set("2027-01-01T08:00Z")
+            with closing(History(database)) as history:
+                service = CalendarTimers(history.calendar_timers, clock=now)
+                prepared = []
+                received = []
+
+                async def prepare(row):
+                    prepared.append(row.timer_id)
+
+                    def submit(delivery):
+                        received.append(delivery.message.async_result.payload["timer_id"])
+                        return True
+                    return submit
+
+                with self.assertLogs("agent_companion.runtime.calendar_timers", "WARNING") as logs:
+                    async with _running(service, prepare):
+                        await _until(lambda: _state(history, missed)[0] == "expired")
+                        for suffix in variants:
+                            self.assertEqual(_state(history, f"ct-{suffix}"), ("failed", None, 0), suffix)
+                        self.assertEqual(prepared, [])
+                        now.set("2027-01-01T09:00:01Z", service)
+                        await _until(lambda: received == [good])
+                        self.assertEqual(prepared, [good])
+                        self.assertEqual(_state(history, good), ("active", "2027-01-02T09:00:00.000000+00:00", 1))
+                self.assertEqual(len(logs.output), len(variants))
+
+    async def test_repeating_timer_repairs_mismatched_time_during_recovery_and_live(self):
+        for recovering in (True, False):
+            with self.subTest(recovering=recovering), closing(History(":memory:")) as history:
+                history.ensure_main_agent(_SESSION)
+                now = _Clock("2027-01-01T07:00Z")
+                service = CalendarTimers(history.calendar_timers, clock=now)
+                tools, _ = _tools(service)
+                received = []
+
+                async def install_mismatched():
+                    result = await _call(tools, _SET, _DAILY)
+                    with history._db:
+                        history._db.execute("UPDATE calendar_timers SET next_fire_at = ? WHERE timer_id = ?",
+                                            ("2027-01-01T08:00:00.000000+00:00", result["timer_id"]))
+                    return result["timer_id"]
+
+                async def prepare(row):
+                    def submit(delivery):
+                        received.append((row.timer_id, delivery.message.async_result.payload["scheduled_at"]))
+                        return True
+                    return submit
+
+                if recovering:
+                    timer_id = await install_mismatched()
+                first_active = history.calendar_timers.first_active
+
+                def read():
+                    # 恢复水位是 07:00，读库时已过真正的 09:00。若被 08:00 错误清除水位，就会跳过今天。
+                    if recovering:
+                        now.set("2027-01-01T09:01Z")
+                    return first_active()
+
+                with patch.object(history.calendar_timers, "first_active", side_effect=read):
+                    async with _running(service, prepare):
+                        if not recovering:
+                            await asyncio.sleep(0)  # 空库完成恢复，之后按实时 now 修复。
+                            now.set("2027-01-01T08:01Z")
+                            timer_id = await install_mismatched()
+                            await _until(lambda: _state(history, timer_id) == ("active", "2027-01-01T09:00:00.000000+00:00", 0))
+                            now.set("2027-01-01T09:01Z", service)
+                        await _until(lambda: received == [(timer_id, "2027-01-01T09:00:00+00:00")])
+                        self.assertEqual(_state(history, timer_id), ("active", "2027-01-02T09:00:00.000000+00:00", 1))
+
+    async def test_calendar_calculation_failure_is_isolated_but_storage_errors_propagate(self):
+        now = _Clock("9999-12-31T23:00Z")
+        with closing(History(":memory:")) as history:
+            history.ensure_main_agent(_SESSION)
+            service = CalendarTimers(history.calendar_timers, clock=now)
+            tools, _ = _tools(service)
+            bad = (await _call(tools, _SET, dict(_DAILY, times=["23:30"])))["timer_id"]
+            good = (await _call(tools, _SET, {"frequency": "once", "at": "9999-12-31T23:59Z"}))["timer_id"]
+            received = []
+
+            async def prepare(row):
+                def submit(_):
+                    received.append(row.timer_id)
+                    return True
+                return submit
+
+            with self.assertLogs("agent_companion.runtime.calendar_timers", "WARNING"):
+                async with _running(service, prepare):
+                    await asyncio.sleep(0)
+                    now.set("9999-12-31T23:59Z", service)
+                    await _until(lambda: received == [good])
+                    self.assertEqual(_state(history, bad), ("failed", None, 0))
+            service = CalendarTimers(history.calendar_timers, clock=now)
+            with patch.object(history.calendar_timers, "first_active", side_effect=OperationalError("synthetic failure")):
+                with self.assertRaisesRegex(OperationalError, "synthetic failure"):
+                    await service.run(prepare)
+
+    async def test_message_rejects_unpaired_surrogates_and_accepts_unicode(self):
+        with closing(History(":memory:")) as history:
+            history.ensure_main_agent(_SESSION)
+            service = CalendarTimers(history.calendar_timers, clock=_Clock("2027-01-01T08:00Z"))
+            tools, _ = _tools(service)
+            for message in ("\ud800", "before\udfffafter"):
+                self.assertEqual(await _call(tools, _SET, dict(_DAILY, message=message)),
+                                 {"error": "invalid_arguments"})
+            self.assertIsNone(history.calendar_timers.first_active())
+            self.assertEqual((await _call(tools, _SET, dict(_DAILY, message="提醒 🌙")))["status"], "accepted")
+            self.assertEqual(history.calendar_timers.first_active().message, "提醒 🌙")
+
+    async def test_file_reopen_skips_missed_and_restores_future_rules(self):
+        now = _Clock("2027-01-01T08:00Z")
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            database = Path(directory, "timers.sqlite3")
+            with closing(History(database)) as history:
+                self.assertEqual(history._db.execute("PRAGMA user_version").fetchone()[0], 6)
+                # 模拟旧 v6 文件缺少附表。重开应补建，不更改已有数据。
+                history._db.execute("DROP TABLE calendar_timers")
+                original_agent = history.ensure_main_agent(_SESSION)
+            with closing(History(database)) as history:
+                self.assertEqual(history.ensure_main_agent(_SESSION), original_agent)
+                service = CalendarTimers(history.calendar_timers, clock=now)
+                tools, _ = _tools(service)
+                missed = (await _call(tools, _SET, {"frequency": "once", "at": "2027-01-01T09:00Z"}))["timer_id"]
+                future = (await _call(tools, _SET, {"frequency": "once", "at": "2027-01-02T11:00+01:00"}))["timer_id"]
+                repeat = (await _call(tools, _SET, dict(_DAILY, message="synthetic reminder")))["timer_id"]
+            now.set("2027-01-02T08:00Z")
+            with closing(History(database)) as history:
+                service = CalendarTimers(history.calendar_timers, clock=now)
+                received = []
+
+                async def prepare(row):
+                    def submit(delivery):
+                        payload = delivery.message.async_result.payload
+                        # 已提交推进，之后才尝试投递。
+                        self.assertEqual(_state(history, row.timer_id)[::2], (payload["status"], payload["fire_count"]))
+                        self.assertEqual(delivery.intent, "trigger")
+                        self.assertEqual(delivery.message.async_result.kind, "timer_fired")
+                        received.append(payload)
+                        return True
+                    return submit
+
+                async with _running(service, prepare):
+                    await _until(lambda: _state(history, repeat)[1].startswith("2027-01-02")
+                                 and _state(history, missed)[0] == "expired")
+                    self.assertEqual(_state(history, missed), ("expired", None, 0))
+                    self.assertEqual(_state(history, future), ("active", "2027-01-02T10:00:00.000000+00:00", 0))
+                    self.assertEqual(received, [])
+                    now.set("2027-01-02T09:00:01Z", service)
+                    await _until(lambda: len(received) == 1)
+                    self.assertEqual(received[0]["scheduled_at"], "2027-01-02T09:00:00+00:00")
+                    self.assertEqual(received[0]["message"], "synthetic reminder")
+                    self.assertNotIn("max_fires", received[0])
+                    self.assertEqual(_state(history, repeat), ("active", "2027-01-03T09:00:00.000000+00:00", 1))
+                    now.set("2027-01-02T10:01Z", service)
+                    await _until(lambda: len(received) == 2)
+                    self.assertEqual(received[1]["scheduled_at"], "2027-01-02T11:00:00+01:00")
+                    self.assertEqual(_state(history, future), ("completed", None, 1))
+                # 重开后不会重投已完成的绝对时点。
+            with closing(History(database)) as history:
+                self.assertEqual(history.calendar_timers.first_active().timer_id, repeat)
+                self.assertEqual(_state(history, future), ("completed", None, 1))
+
+    async def test_cancellation_session_isolation_and_stale_claim(self):
+        now = _Clock("2027-01-01T08:00Z")
+        with closing(History(":memory:")) as history:
+            history.ensure_main_agent(_SESSION)
+            other_session = private_session_id(_OTHER)
+            history.ensure_main_agent(other_session)
+            service = CalendarTimers(history.calendar_timers, clock=now)
+            tools, timer = _tools(service)
+            other_tools, _ = _tools(service, _OTHER)
+            created = await _call(tools, _SET, _DAILY)
+            timer_id = created["timer_id"]
+            self.assertEqual(created["next_fire_at"], "2027-01-01T09:00:00+00:00")
+            self.assertEqual(await _call(other_tools, _CANCEL, {"timer_id": timer_id}, other_session),
+                             {"status": "not_active"})
+            self.assertEqual(await _call(tools, _SET, _DAILY, other_session), {"error": "not_parent_session"})
+            self.assertEqual(await _call(tools, _SET, {"frequency": "once", "at": "2027-01-01T08:00Z"}),
+                             {"error": "time_not_future"})
+            self.assertEqual(await _call(tools, _SET, '{"frequency":"daily","times":["09:00"],"times":["10:00"]}'),
+                             {"error": "invalid_arguments"})
+            interval = await _call(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30})
+            self.addCleanup(timer.close)
+            self.assertEqual(await _call(tools, _CANCEL, {"timer_id": interval["timer_id"]}), {"status": "cancelled"})
+            row = history.calendar_timers.first_active()
+            prepared = asyncio.Event()
+            release = asyncio.Event()
+            advanced = asyncio.Event()
+            submitted = []
+
+            async def prepare(_):
+                prepared.set()
+                await release.wait()
+                return submitted.append
+
+            advance_original = history.calendar_timers.advance
+
+            def advance(*args, **kwargs):
+                result = advance_original(*args, **kwargs)
+                advanced.set()
+                return result
+
+            with patch.object(history.calendar_timers, "advance", side_effect=advance):
+                async with _running(service, prepare):
+                    try:
+                        await asyncio.sleep(0)
+                        now.set("2027-01-01T09:00:00.001Z", service)
+                        await asyncio.wait_for(prepared.wait(), 1)
+                        self.assertEqual(await _call(tools, _CANCEL, {"timer_id": timer_id}), {"status": "cancelled"})
+                    finally:
+                        release.set()
+                    await asyncio.wait_for(advanced.wait(), 1)
+            self.assertEqual(submitted, [])
+            self.assertEqual(_state(history, timer_id), ("cancelled", None, 0))
+            self.assertFalse(history.calendar_timers.advance(row, next_fire_at=None, status="completed", increment=True))
+
+    async def test_failed_delivery_skips_backlog_and_retains_next_occurrence(self):
+        now = _Clock("2027-01-01T08:00Z")
+        with closing(History(":memory:")) as history:
+            history.ensure_main_agent(_SESSION)
+            service = CalendarTimers(history.calendar_timers, clock=now)
+            tools, _ = _tools(service)
+            timer_id = (await _call(tools, _SET, _DAILY))["timer_id"]
+            attempts = []
+
+            async def prepare(_):
+                def submit(delivery):
+                    attempts.append(delivery.message.async_result.payload["scheduled_at"])
+                    return len(attempts) > 1
+                return submit
+
+            async with _running(service, prepare):
+                await asyncio.sleep(0)
+                with self.assertLogs("agent_companion.runtime.calendar_timers", "WARNING"):
+                    now.set("2027-01-03T10:00Z", service)
+                    await _until(lambda: len(attempts) == 1)
+                self.assertEqual(_state(history, timer_id), ("active", "2027-01-04T09:00:00.000000+00:00", 1))
+                now.set("2027-01-04T09:00:01Z", service)
+                await _until(lambda: len(attempts) == 2)
+            self.assertEqual(attempts, ["2027-01-01T09:00:00+00:00", "2027-01-04T09:00:00+00:00"])
+
+    async def test_feishu_recreates_correct_route_and_wakes_real_runtime_without_user_input(self):
+        now = _Clock("2027-01-01T08:00Z")
+        seen = asyncio.Future()
+        poller_ready = asyncio.Event()
+        service_instances = []
+
+        class Model:
+            async def stream(self, messages, tools, **_):
+                if not seen.done():
+                    seen.set_result((messages, tools))
+                for event in ():  # 验证唤醒不需要渠道回复或模型 I/O。
+                    yield event
+
+        async def fake_cli(argv, data, timeout):
+            if argv[1:4] != ("api", "GET", "/open-apis/authen/v1/user_info"):
+                raise AssertionError("unexpected CLI call")
+            return CommandResult(0, json.dumps({"ok": True, "identity": "user",
+                                                 "data": {"open_id": _ACCOUNT.key}}).encode(), b"")
+
+        async def poller(_):
+            poller_ready.set()
+            await asyncio.Future()  # 不提供任何用户文字或来电。
+
+        def open_service(store):
+            service = CalendarTimers(store, clock=now)
+            service_instances.append(service)
+            return service
+
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            settings = Settings(database=Path(directory, "feishu.sqlite3"), workspace_root=Path(directory, "workspaces"),
+                                feishu=FeishuSettings(cli="mock-cli"))
+            with closing(History(settings.database)) as history:
+                history.bind_feishu_private(private_feishu_identity(_ACCOUNT), started_ms=1)
+                history.ensure_main_agent(_SESSION)
+                service = CalendarTimers(history.calendar_timers, clock=now)
+                tools, _ = _tools(service)
+                result = await _call(tools, _SET, {"frequency": "once", "at": "2027-01-01T09:00Z", "message": "fixture"})
+                valid = history.calendar_timers.first_active()
+                history.calendar_timers.create(replace(
+                    valid, timer_id="ct-invalid-route", peer_open_id=_OTHER.key,
+                    rule=json.dumps({"frequency": "once", "at": "2027-01-01T08:59:00+00:00"}),
+                    next_fire_at="2027-01-01T08:59:00.000000+00:00"))
+            discovery = FeishuDiscovery("mock-cli", timeout=1, runner=fake_cli)
+            roles = {"main": AgentRole(None, (_SET, _CANCEL))}
+            with (closing(History(settings.database)) as history,
+                  patch.object(FeishuPoller, "run", poller),
+                  patch("agent_companion.app.CalendarTimers", side_effect=open_service)):
+                task = asyncio.create_task(run_feishu(settings, history, Model(), object(), roles=roles, discovery=discovery))
+                try:
+                    await asyncio.wait_for(poller_ready.wait(), 1)
+                    await asyncio.sleep(0)
+                    now.set("2027-01-01T09:00:01Z", service_instances[0])
+                    messages, tools = await asyncio.wait_for(seen, 1)
+                    self.assertEqual({tool.name for tool in tools}, {_SET, _CANCEL})
+                    self.assertFalse(any(msg.kind == "user" for msg in messages))
+                    event = messages[-1].async_result
+                    self.assertEqual(event.kind, "timer_fired")
+                    self.assertEqual(event.payload["timer_id"], result["timer_id"])
+                    self.assertEqual(event.payload["message"], "fixture")
+                    self.assertEqual(_state(history, result["timer_id"]), ("completed", None, 1))
+                    self.assertIsNone(history._db.execute("SELECT 1 FROM agents WHERE session_id = ?",
+                                                           (private_session_id(_OTHER),)).fetchone())
+                finally:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+    async def test_offline_runtime_does_not_offer_unbacked_calendar_tool(self):
+        with closing(History(":memory:")) as history:
+            async with running_agent(Settings(), history, object(), object(), session_id="offline",
+                                     roles={"main": AgentRole(None, (_SET, _CANCEL))}) as (runtime, _):
+                self.assertEqual({tool.name for tool in runtime._tools.specs}, {_CANCEL})

@@ -15,6 +15,7 @@ from uuid import uuid4
 from ..images import UNAVAILABLE_IMAGE, image_filename
 from ..protocol import (AsyncToolResult, DeliveryStatus, Image, Message, MessageDelivery, Part, PrivateData,
                          Reasoning, Text, ToolCall, UserSource)
+from ._calendar_timers import CALENDAR_TIMER_SCHEMA, CalendarTimerStore
 from ._history_search import (excerpt, excerpts_pattern, history_text, index_body, initialize_tokenizer,
                               match_expression, query_terms)
 from ._reply_writers import ReplyWriters
@@ -395,6 +396,9 @@ class History:
                     # 打开时只预检已有归属；空库由绑定事务认领。
                     self.check_feishu_private(feishu_private_owner)
                 self._db.execute(_MODEL_ORIGINS)
+                for statement in CALENDAR_TIMER_SCHEMA:  # 独立附表，不搬迁既有 v6 数据。
+                    self._db.execute(statement)
+            self.calendar_timers = CalendarTimerStore(lambda: self._db)
             self._reply_writers = ReplyWriters(database_file)
         except BaseException:
             self.close()

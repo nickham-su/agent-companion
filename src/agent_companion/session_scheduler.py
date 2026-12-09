@@ -18,6 +18,8 @@ _Trigger = Callable[[Callable[[], bool]], None]
 def _content(message: Message) -> str:
     """DEBUG 日志用的单行全文；结果信封同样展开，换行交给日志转义。"""
     if message.async_result is not None:
+        if message.async_result.kind == "timer_fired" and message.async_result.payload.get("timer_type") == "calendar":
+            return '"[日历定时事件内容已省略]"'
         return json.dumps(message.async_result.payload, ensure_ascii=False, sort_keys=True,
                           default=str)
     text = "".join(part.text for part in message.parts if isinstance(part, Text))

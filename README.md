@@ -41,7 +41,7 @@ python -m venv .venv
 
 排查时改为 `log_level = "DEBUG"`。用 `run` 和 `reply` ID 串起输入、模型、工具与投递；另外记录上下文压缩、子任务和实时语音的阶段状态。消息正文只在下面两条投递日志中以 `content=` 输出，可能包含用户原文、子任务结果或语音转写；只在本机排查时启用 `DEBUG`，日志勿外传。工具参数、原始请求和密钥仍不记录，也不逐 token 或逐音频帧输出。
 
-- `scheduler input submitted`：按提交给 Runtime 的顺序逐条记录，包含主/子 Agent、批内位置、消息类型、投递意图和 `content=` 全文；子任务结果与定时器事件展开为结果信封。
+- `scheduler input submitted`：按提交给 Runtime 的顺序逐条记录，包含主/子 Agent、批内位置、消息类型、投递意图和 `content=` 全文；子任务和间隔定时器的结果展开为信封，日历定时器事件省略内容。
 - `Feishu text receipt confirmed` 表示通道收齐文字并打印全文，不表示已发送；CLI 确认发送另有 `Feishu text send confirmed`，只记录字数。语音看 `voice playback finished`，`content=` 是回执已确认的文字，未播完的部分不包含在内。
 
 模型调用失败时看 `model request failure`：`purpose` 区分回复和后台摘要，`stage`、`reason`、`category` 帮助判断出错阶段和类别；已知时还会记录 HTTP 状态和请求字节数。不会输出请求地址、响应内容或打开第三方 HTTP 库的调试日志。
@@ -244,7 +244,7 @@ MiniMax 流式合成也可能以 HTTP 200 返回 JSON 业务错误而不是 SSE�
 正式启动时，只从进程启动工作目录的 `agents/` 加载顶层 UTF-8 `.md` 文件，不跟随符号链接，不读取旧 `AGENTS.md`。必须有通过校验的 `agents/main.md`，否则启动失败。仓库和部署包只提供 `main.example.md` 和 `sub.example.md`；`*.example.md` 不加载。本机实际角色文件由 Git 忽略。配置修改后重启生效。
 
 - `main.md` 是主角色。要添加子角色，将 `sub.example.md` 复制为 `review.md` 等实际文件；去掉 `.md` 的文件名就是角色 ID。
-- 每个文件开头用两行独占的 `+++` 包围 TOML 头部：`model_id` 必须指向已定义的 `[models.llm.<ID>]`，没有默认、继承或角色级字段覆盖；`tools` 必须是工具名数组，可填 `delegate_to_agent`、`get_agent_status`、`set_timer`、`cancel_timer`、`bash`、`view_image`、`send_text`、`end_run`、`search_history`、`read_history`，或填 `[]` 不启用工具；`description` 是角色分工，子角色必填非空描述，主角色可省略。只有主角色也能启动。`tools` 是该角色工具权限的唯一来源：配置的工具会提供给模型，未配置的不能执行，不按本轮输入来源另行授权。
+- 每个文件开头用两行独占的 `+++` 包围 TOML 头部：`model_id` 必须指向已定义的 `[models.llm.<ID>]`，没有默认、继承或角色级字段覆盖；`tools` 必须是工具名数组，可填 `delegate_to_agent`、`get_agent_status`、`set_timer`、`set_calendar_timer`、`cancel_timer`、`bash`、`view_image`、`send_text`、`end_run`、`search_history`、`read_history`，或填 `[]` 不启用工具；`description` 是角色分工，子角色必填非空描述，主角色可省略。只有主角色也能启动。`tools` 是该角色工具权限的唯一来源：会话支持且配置的工具会提供给模型，未配置的不能执行，不按本轮输入来源另行授权。
 - 子角色可在头部配置 `singleton = true`，使每个直属父 Agent 只使用该角色的一个实例。该字段只接受 TOML 布尔值，省略时为 `false`；`main.md` 不得配置此字段。从多实例切换到单例时，请使用新数据库；程序不会迁移、合并或删除既有实例。
 - 结束分隔线后的 Markdown 正文原样作为该角色的系统提示词，包括空行与换行。角色文件限 32 KiB，格式或工具名无效会在启动时报告对应文件。**角色正文和用于选择子角色的描述会发给模型服务，不要放入密钥、凭据或隐私信息，只在可信工作目录启动。**
 
@@ -304,6 +304,24 @@ MiniMax 流式合成也可能以 HTTP 200 返回 JSON 业务错误而不是 SSE�
 角色 `tools` 包含 `set_timer` 时，该 Agent 可登记会话定时器。默认单次触发；单次和循环的 `interval_seconds` 都必须是至少 30 秒的有限数字，可以是小数。循环时传 `mode: "repeat"`，并指定 `max_fires`（1–100 的整数，含两端）。单次和循环合计每个会话最多 8 个活跃定时器，取消或完成后释放名额。`message` 可选，登记立即返回 `timer_id`，例如 `t-4c7e0a93b2-1`，由会话绑定的随机前缀与递增序号组成。
 
 到期只向调度器投递 `timer_fired`，最后一次带 `completed` 状态和说明。消息可唤醒空闲 Runtime，也可能在当前工具续轮被处理；语音输入期间可暂存，模型处理时间不作保证。启用了相应工具时，定时唤醒可委派任务或再登记定时器；`cancel_timer` 可用 `timer_id` 停止本会话的后续触发，不撤回已投递消息。会话解绑即撤销回调，进程重启不会恢复定时器；事件循环延误时，循环定时器从实际交接起计算下一次，不集中补发。
+
+### 按日历触发的持久定时器
+
+飞书正式入口的主会话可通过角色 `tools` 启用 `set_calendar_timer`。它与 `set_timer` 独立启用，共用 `cancel_timer`。子 Agent 和未注入日历服务的离线运行不提供这个工具。
+
+| 参数 | 类型 | 用法 |
+| --- | --- | --- |
+| `frequency` | 字符串 | 必填：`once`、`daily`、`weekly`、`monthly`。 |
+| `at` | 字符串 | 仅 `once` 必填：未来的 `YYYY-MM-DDTHH:MM`，可带秒、偏移或 `Z`。如 `2027-01-15T09:00+08:00`。自带偏移时不能传 `timezone`。 |
+| `times` | 字符串数组 | 重复模式必填：至少一个 24 小时制 `HH:MM`，例如 `["00:00", "06:00", "12:00", "18:00"]`。 |
+| `weekdays` | 整数数组 | 仅 `weekly` 必填：至少一天，`1` 为周一，`7` 为周日。 |
+| `month_days` | 整数数组 | 仅 `monthly` 必填：至少一天，范围 `1–31`。当月不存在的日期跳过。 |
+| `timezone` | 字符串 | 可选 IANA 时区，如 `Asia/Shanghai`。不传时使用服务机器或容器的本机时区，不是用户设备的时区。 |
+| `message` | 字符串 | 可选，到期时传给模型。 |
+
+数组内不允许重复，不传当前模式不适用的字段。每个选中的日期都使用整套 `times`；例如每周一、三、五 15:00 用 `frequency: "weekly"`、`weekdays: [1, 3, 5]`、`times: ["15:00"]`。整组一条 SQLite 记录和一个 `timer_id`，创建后返回带偏移的 `next_fire_at`。重复计划直到取消。默认时区以创建时解析的规则为准；无法识别本机时区会返回 `local_timezone_unavailable`，请明确提供 IANA 时区。本地单次时点因夏令时不存在或有歧义时拒绝，需用明确偏移重新指定；重复时点缺失则跳过，回拨时只使用较早的时点。
+
+停机错过的单次过期，重复计划跳到启动后的下一个时点，不补发。到期先推进 SQLite 状态，然后尝试交接 `timer_fired`，会在必要时启动原飞书会话；事件带 `timer_type: "calendar"`、`scheduled_at` 和 `fire_count`，不会直接发送渠道消息。提交状态后若进程崩溃或交接失败，这一次可能漏发，同一时点不会因重启重复触发；重复计划的后续时点仍保留。移除角色工具只限制后续调用，不取消已登记的计划。
 
 把 `"search_history"` 和 `"read_history"` 加入相应角色的 `tools` 即可启用，主、子角色默认均不开启。它们只访问调用者所在的会话，压缩已覆盖的原文仍可查找和读取。
 

@@ -1,7 +1,7 @@
 """主会话的进程内定时器；到期仅向当前绑定的调度器交接内部输入。"""
 
 from asyncio import TimerHandle, get_running_loop
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 import json
 import logging
@@ -66,9 +66,11 @@ class _Timer:
 class Timers:
     """一条会话绑定下的工具和回调，仅由同一个事件循环驱动。"""
 
-    def __init__(self, session_id: str, submit: Callable[[MessageDelivery], bool]) -> None:
+    def __init__(self, session_id: str, submit: Callable[[MessageDelivery], bool], *,
+                 cancel_calendar: Callable[[str], Awaitable[bool]] | None = None) -> None:
         self._session_id = session_id
         self._submit = submit
+        self._cancel_calendar = cancel_calendar
         self._loop = get_running_loop()
         self._id_prefix = f"t-{token_hex(5)}"
         self._next_id = 1
@@ -138,8 +140,12 @@ class Timers:
         timer_id = args.get("timer_id")
         if args.keys() != {"timer_id"} or not isinstance(timer_id, str) or not timer_id.strip():
             return _INVALID_ARGUMENTS
-        timer = self._active.pop(timer_id, None) if context.session_id == self._session_id else None
+        if context.session_id != self._session_id:
+            return '{"status":"not_active"}'
+        timer = self._active.pop(timer_id, None)
         if timer is None:
+            if not self._closed and self._cancel_calendar is not None and await self._cancel_calendar(timer_id):
+                return '{"status":"cancelled"}'
             return '{"status":"not_active"}'
         if timer.handle is not None:
             timer.handle.cancel()

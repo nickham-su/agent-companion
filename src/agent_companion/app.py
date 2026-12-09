@@ -11,10 +11,12 @@ from math import ceil
 from time import time
 from typing import TYPE_CHECKING
 
-from .channels.feishu.cli import FeishuDiscovery
+from .channels.feishu.channel import private_session_id
+from .channels.feishu.cli import FeishuDiscovery, parse_open_id
 from .config import FeishuSettings, Settings
 from .feishu_private import run_private_chats
 from .protocol import Channel, ChannelUser, Model, TextSender
+from .runtime.calendar_timers import CalendarTimers
 from .runtime.compaction import Compactions
 from .runtime.engine import Runtime
 from .runtime.send_text import TextSendBinding
@@ -61,6 +63,7 @@ async def running_agent(
     user: ChannelUser | None = None, text_sender: TextSender | None = None,
     retry_sqlite_locks: bool = False, compactions: Compactions | None = None,
     schedulers: SessionSchedulers | None = None, root_tools: tuple[Tool, ...] = (),
+    calendar_timers: CalendarTimers | None = None,
 ) -> AsyncIterator[tuple[Runtime, AgentTree]]:
     """组装一条主路由的 Agent 树；注入的压缩管理器由应用入口关闭。"""
     if schedulers is None:
@@ -88,10 +91,19 @@ async def running_agent(
         workspace = None
         if user is not None:
             workspace = Workspace.for_user(settings.workspace_root, user.key)
+        cancel_root_calendar = None
+        if (calendar_timers is not None and user is not None and parse_open_id(user.key) is not None
+                and private_session_id(user) == session_id):
+            root_tools += (calendar_timers.tool(session_id, user),)
+
+            async def cancel_bound_calendar(timer_id: str) -> bool:
+                return await calendar_timers.cancel(session_id, timer_id)
+            cancel_root_calendar = cancel_bound_calendar
+
         tree = AgentTree(agent, history, models, roles=roles,
                          schedulers=schedulers, text_binding=text_binding,
                           retry_sqlite_locks=retry_sqlite_locks, compactions=compactions, workspace=workspace,
-                          root_tools=root_tools)
+                          root_tools=root_tools, cancel_root_calendar=cancel_root_calendar)
         yield tree.bind_root(channel, owner), tree
     finally:
         try:
@@ -172,14 +184,16 @@ async def prepare_private_feishu(
                                          idle_timeout=settings.voice.idle_timeout, copy_text=feishu.voice_text_copy)
             compactions = Compactions(db)
             schedulers = SessionSchedulers()
+            calendar_timers = CalendarTimers(db.calendar_timers)
             try:
                 await run_private_chats(
                     discovery, db, file_asr, account=account, started_ms=started_ms, incoming=incoming,
                     schedulers=schedulers, workspace_root=settings.workspace_root, speakers=speakers,
+                    calendar_timers=calendar_timers,
                     open_agent=lambda agent, channel, user: running_agent(
                         settings, db, model, channel, session_id=agent.session_id, agent=agent, roles=roles, user=user,
                         text_sender=channel.send_plain_text, retry_sqlite_locks=True,
-                        compactions=compactions, schedulers=schedulers,
+                        compactions=compactions, schedulers=schedulers, calendar_timers=calendar_timers,
                         root_tools=(make_speaker_tools(speakers, user, session_id=agent.session_id,
                                                        agent_id=agent.agent_id, sqlite=sqlite,
                                                        send_text=channel.send_plain_text)

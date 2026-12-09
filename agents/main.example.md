@@ -10,6 +10,7 @@ model_id = "chat"
 # - get_agent_status：查询直属子 Agent 的状态快照。
 # - search_history / read_history：按关键词定位并读取当前会话的历史正文，按需同时启用。
 # - set_timer：登记定时器，到期时唤醒会话。
+# - set_calendar_timer：登记可跨重启的日历定时器，仅正式飞书主会话可用，停机不补发。
 # - cancel_timer：取消当前会话的定时器。
 # - bash：执行 Bash 命令并等待结果。
 # - view_image：查看工作区相对路径指定的图片。
@@ -18,7 +19,7 @@ model_id = "chat"
 # - get_speaker_matching_status：查询声音采集授权与匹配生效状态，可显式声明紧邻的开场询问。
 # - set_speaker_capture_authorization：启用或停用声音采集授权。
 # - clear_speaker_information：清空当前联系人的声音模板和采集进度。
-tools = ["delegate_to_agent", "set_timer", "cancel_timer", "get_speaker_matching_status",
+tools = ["delegate_to_agent", "set_timer", "set_calendar_timer", "cancel_timer", "get_speaker_matching_status",
          "set_speaker_capture_authorization", "clear_speaker_information"]
 # 若启用会话历史查询，可在 tools 中加入 "search_history", "read_history"。
 # Bash 以服务账号权限执行，工作目录不是沙箱；如有需要再在 tools 中加入 "bash"。

@@ -13,9 +13,11 @@ from time import time
 from typing import TYPE_CHECKING
 
 from .channels.feishu.channel import FeishuChannel, FeishuInput, FeishuPoller, private_session_id
-from .channels.feishu.cli import FeishuDiscovery
+from .channels.feishu.cli import FeishuDiscovery, parse_open_id
 from .protocol import ChannelUser, Message, MessageDelivery, ReplyDelivery, ReplyStream, VoiceOpening
+from .runtime.calendar_timers import CalendarTimers
 from .runtime.engine import Runtime
+from .runtime.sqlite_access import SQLiteAccess
 from .runtime.subtasks import AgentTree
 from .session_scheduler import SessionScheduler, SessionSchedulers
 from .speech.asr import FileASR
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
     from .feishu_calls import IncomingCalls
     from .speech.speaker import SpeakerProfiles
     from .speech.voice import VoiceChannel
+    from .storage._calendar_timers import CalendarTimerRow
 
 
 _LOG = logging.getLogger(__name__)
@@ -55,6 +58,7 @@ class _Route:
         self._open_agent = open_agent
         self._inbound = asyncio.Event()
         self.channel = FeishuChannel(discovery.for_user(user), select_voice=self._select_voice)
+        self._stack.push_async_callback(self.channel.close)
 
     def _inbound_stopped(self) -> bool:
         # 不确认再也无法从该 Runtime 队列消费的原始批次。
@@ -65,7 +69,7 @@ class _Route:
         if not self._inbound_stopped():
             self._inbound.set()
 
-    async def prepare_agent(self, *, wait_for_lock: bool = True) -> bool:
+    async def prepare_agent(self, *, wait_for_lock: bool = True, retry_storage: bool = False) -> bool:
         if not wait_for_lock and self._agent_lock.locked():
             return False
         async with self._agent_lock:
@@ -73,7 +77,14 @@ class _Route:
                 return False
             if self._agent is None:
                 # 文字批次和来电共用同一存储身份和初始化锁。
-                root = self._history.ensure_main_agent(self._session_id)
+                if retry_storage:
+                    # 定时器没有飞书输入轮询自带的重试机会。
+                    sqlite = SQLiteAccess(retry_locks=True, stopped=lambda: self._closed)
+                    root = await sqlite.write_input(lambda: self._history.ensure_main_agent(self._session_id))
+                    if self._closed:
+                        return False
+                else:
+                    root = self._history.ensure_main_agent(self._session_id)
                 self._agent = await self._stack.enter_async_context(
                     self._open_agent(root, self.channel, self._user))
                 if self._closed:
@@ -82,6 +93,11 @@ class _Route:
                     self._scheduler = self._schedulers.get_or_create(self._session_id)
                     self._revoke_input = self._scheduler.input_revoker()
             return not self._closed
+
+    def submit_timer(self, delivery: MessageDelivery) -> bool:
+        return (not self._closed and self._agent is not None and not self._agent[0].input_retry_forbidden
+                and self._scheduler is not None
+                and self._scheduler.submit_internal(delivery))
 
     def _submit_messages(self, deliveries: tuple[MessageDelivery, ...]) -> None:
         scheduler = self._scheduler
@@ -211,7 +227,6 @@ class _Route:
     async def run(self) -> None:
         try:
             async with self._stack:
-                self._stack.push_async_callback(self.channel.close)
                 try:
                     while True:
                         await self._inbound.wait()
@@ -242,7 +257,8 @@ class _Route:
 
 async def run_private_chats(discovery: FeishuDiscovery, history: History, asr: FileASR, *, account: ChannelUser,
                             started_ms: int, open_agent: _OpenAgent, schedulers: SessionSchedulers, workspace_root: Path,
-                            incoming: IncomingCalls | None = None, speakers: SpeakerProfiles | None = None) -> None:
+                            incoming: IncomingCalls | None = None, speakers: SpeakerProfiles | None = None,
+                            calendar_timers: CalendarTimers | None = None) -> None:
     inputs = FeishuInput(discovery, asr, history, workspace_root=workspace_root)
     routes: dict[ChannelUser, _Route] = {}
     tasks: list[asyncio.Task[None]] = []
@@ -262,22 +278,39 @@ async def run_private_chats(discovery: FeishuDiscovery, history: History, asr: F
                 tasks.append(group.create_task(route.run()))
             return route
 
-        def stop() -> None:
+        async def prepare_timer(row: CalendarTimerRow) -> Callable[[MessageDelivery], bool] | None:
+            user = parse_open_id(row.peer_open_id)
+            if stopping or user is None or user == account or private_session_id(user) != row.session_id:
+                return None
+            route = route_for(user)
+            return route.submit_timer if await route.prepare_agent(retry_storage=True) else None
+
+        timer_task = group.create_task(calendar_timers.run(prepare_timer)) if calendar_timers is not None else None
+
+        def stop_timers() -> None:
             nonlocal stopping
             if not stopping:
                 stopping = True
+                if calendar_timers is not None and timer_task is not None:
+                    calendar_timers.stop()
+                    timer_task.cancel()
+                # 必须在轮询器可能异步收尾前撤销入口；实际路由收尾等定时任务退出。
                 for route in routes.values():
                     route.stop_accepting()
-                for task in tasks:
-                    if not task.cancelling():
-                        task.cancel()
 
         poller = FeishuPoller(discovery, account=account, history=history, private_started_ms=started_ms,
                               clock=time,
-                              notify_user=lambda user: route_for(user).notify_inbound(), before_close=stop)
+                              notify_user=lambda user: route_for(user).notify_inbound(), before_close=stop_timers)
         if incoming is not None:
             tasks.append(group.create_task(incoming.run(route_for)))
         try:
             await poller.run()
         finally:
-            stop()
+            stop_timers()
+            try:
+                if timer_task is not None:
+                    await asyncio.gather(timer_task, return_exceptions=True)
+            finally:
+                for task in tasks:
+                    if not task.cancelling():
+                        task.cancel()
