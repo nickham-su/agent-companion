@@ -112,6 +112,7 @@ voice_id = "longanhuan_v3.1"  # 示例配对；也可将两项同时改为 cosyv
 # 声音匹配可选：必须同时设置模型与阈值；无默认值，须用真实通话回放校准，修改后重启。
 # speaker_model = "models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 # speaker_reject_threshold = <本地校准值>  # (-1, 1)，用于采集一致性和通话匹配；越低越宽松
+# speaker_match_min_speech_seconds = 0.4  # 仅通话匹配，累计有效人声秒数，[0.1, 1.0]，向上取整为 32 毫秒帧
 # speech_frames = 3  # 连续多少个 32 毫秒的人声帧才确认开口
 # silence_seconds = 1  # 连续静默多久后结束本轮录音（秒）
 # segment_pause_seconds = 0.4  # 只在通话走文件 ASR 时生效；连续静默多久可切段（秒）

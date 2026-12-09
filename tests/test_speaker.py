@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from io import BytesIO
 import json
-from math import isclose, pi, sin
+from math import isclose, nextafter, pi, sin
 import os
 import re
 from pathlib import Path
@@ -41,7 +41,7 @@ from agent_companion.storage.sqlite import FeishuBindingError, History, Summary,
 
 from test_bailian_speech import _opus
 from test_message_support import PNG_BYTES, PNG_URL, image_workspace, tool_calls
-from test_voice import _ASR, _Device, _SETTINGS, _TTS, _Vad, _until
+from test_voice import _ASR, _Device, _SETTINGS, _TTS, _Vad, _reply, _until
 from test_voice_stream import _StreamASR
 
 
@@ -84,6 +84,25 @@ class SpeakerSettingsTest(unittest.TestCase):
         with self.assertRaises(ConfigError):
             VoiceSettings(speaker_reject_threshold=0)
 
+    def test_match_minimum_accepts_only_finite_numbers_in_closed_range(self):
+        root = Path("settings") / "fixture.toml"
+        key = "speaker_match_min_speech_seconds"
+        self.assertEqual(getattr(_load_voice({}, root), key), 0.4)
+        for seconds in (0.1, 0.4, 1.0, 1):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(getattr(_load_voice({key: seconds}, root), key), seconds)
+        for invalid in (nextafter(0.1, 0), nextafter(1.0, 2), True, "0.4", None, float("nan"), float("inf"),
+                        -float("inf")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ConfigError, key):
+                _load_voice({key: invalid}, root)
+
+    def test_match_minimum_rounds_up_at_exact_frame_boundaries(self):
+        for seconds, expected in ((0.1, 4), (0.4, 13), (1.0, 32), (0.352, 11), (nextafter(0.352, 1), 12)):
+            with self.subTest(seconds=seconds):
+                settings = replace(_SETTINGS, speaker_match_min_speech_seconds=seconds)
+                voice = VoiceChannel(_ASR(), _TTS(), _Vad(), settings, asr_timeout=1, max_audio_seconds=120)
+                self.assertEqual(voice._speaker_match_frames, expected)
+
     def test_existing_v6_keeps_data_and_owner_scope(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "fixture.sqlite"
@@ -117,9 +136,11 @@ class SpeakerSettingsTest(unittest.TestCase):
         path = Path(os.environ["AGENT_COMPANION_CAMPP_SMOKE_MODEL"])
         model = CampPlus(path)
         pcm = b"".join(pack("<h", int(4000 * sin(2 * pi * 177 * i / 16_000))) for i in range(4 * 16_000))
-        for frames in (25, 63, 125):
+        for frames in (25, 63, 125, 13, 4):
             with self.subTest(frames=frames):
                 embedding = model(pcm[:frames * INPUT_FRAMES * 2])
+                if frames in (13, 4) and embedding is None:
+                    self.skipTest("该长度的合成片段未提取到声纹，无法评分")
                 self.assertIsNotNone(embedding)
                 self.assertEqual(len(embedding), 192)
                 self.assertTrue(isclose(sum(value * value for value in embedding), 1.0))
@@ -169,7 +190,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.service.profile(_OTHER).template)
         self.service.authorize(_PEER, False)
         self.assertIsNotNone(profile.template)  # 取消不清内存
-        self.assertIsNone(call.gate(2))
+        self.assertIsNone(call.gate(2, match_frames=13))
         restarted = self.service_with(_embed)
         self.assertIs(restarted.profile(_PEER).authorization, False)
         self.assertIsNone(restarted.profile(_PEER).template)
@@ -387,7 +408,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 await speak(voice)
             self.assertIsNotNone(profile.template)
             self.assertFalse(profile.effective)
-            _feed(voice, _OWNER, 32)
+            _feed(voice, _OWNER, 13)
             await _settle(self.service)
             _feed(voice, _OWNER)
             self.assertTrue(profile.effective)
@@ -565,7 +586,8 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 profile.effective = False
                 profile.template = (1.0, 0.0)
                 file, stream = _ASR(), _StreamASR() if use_stream else None
-                voice = VoiceChannel(file, _TTS(), _Vad(), replace(_SETTINGS, silence_seconds=0.32),
+                settings = replace(_SETTINGS, silence_seconds=0.32, speaker_match_min_speech_seconds=0.8)
+                voice = VoiceChannel(file, _TTS(), _Vad(), settings,
                                      streaming=stream, asr_timeout=1, max_audio_seconds=120)
                 schedulers = SessionSchedulers()
                 route = _Route(SimpleNamespace(for_user=lambda _: Mock()), _PEER, history=self.db,
@@ -628,36 +650,181 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn(_BYSTANDER * 32, audio)
                         self.assertEqual(sum(item.message.text == "声音匹配已生效。" for item in recorded), 1)
 
-    async def test_independent_short_utterance_and_rejected_tail_are_different(self):
+    async def test_short_utterance_does_not_interrupt_or_transcribe_with_matching(self):
         profile = self.service.authorize(_PEER, True)
         profile.template = (1.0, 0.0)
-        voice = VoiceChannel(_ASR(), _TTS(), _Vad(), _SETTINGS, asr_timeout=1, max_audio_seconds=120)
-        voice.bind_speaker(self.service.call(_PEER, lambda: None))
-        events = []
-        with self.assertLogs("agent_companion.speech.speaker", "DEBUG") as diagnostic:
-            async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
-                _feed(voice, _BYSTANDER, 32)
+        for playing in (False, True):
+            with self.subTest(playing=playing):
+                asr, tts, device = _ASR(), _TTS(size=8), _Device()
+                voice = VoiceChannel(asr, tts, _Vad(), _SETTINGS, asr_timeout=1, max_audio_seconds=120)
+                voice.bind_speaker(self.service.call(_PEER, lambda: None))
+                events = []
+                async with voice.connected(device, lambda *event: events.append(event), capture_enabled=False):
+                    if playing:
+                        reply = _reply("playing", "测试播报。", close=False)
+                        delivery = asyncio.create_task(voice.deliver(reply))
+                        await _until(lambda: bool(tts.calls))
+                        self.assertTrue(any(device.pull(4)))
+                    with self.assertLogs("agent_companion.speech.speaker", "DEBUG") as diagnostic:
+                        _feed(voice, _OWNER, 12)
+                        self.assertIsNotNone(voice._opening_gate)
+                        self.assertIsNone(self.service._job)
+                        _feed(voice, _QUIET, voice._end_frames)
+                    self.assertIsNone(voice._opening_gate)
+                    self.assertFalse(events or asr.files or voice._pending)
+                    if playing:
+                        self.assertTrue(any(device.pull(4)))
+                        reply.close()
+                        self.assertEqual((await delivery).status, DeliveryStatus.FULL)
+                log = "\n".join(diagnostic.output)
+                self.assertIn("decision=reject reason=insufficient_speech", log)
+                self.assertNotIn(_PEER.key, log)
+                self.assertNotIn(_ACCOUNT, log)
+
+    async def test_short_utterance_still_transcribes_without_active_matching(self):
+        for mode in ("unconfigured", "unauthorized", "no_template"):
+            with self.subTest(mode=mode):
+                asr = _ASR()
+                settings = replace(_SETTINGS, speaker_match_min_speech_seconds=1.0)
+                voice = VoiceChannel(asr, _TTS(), _Vad(), settings, asr_timeout=1, max_audio_seconds=120)
+                if mode != "unconfigured":
+                    profile = self.service.authorize(_PEER, mode == "no_template")
+                    profile.template = None if mode == "no_template" else (1.0, 0.0)
+                    voice.bind_speaker(self.service.call(_PEER, lambda: None))
+                events = []
+                async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
+                    _feed(voice, _OWNER, 3)
+                    self.assertEqual(events, [(None, True)])
+                    _feed(voice, _QUIET, voice._end_frames)
+                    await _until(lambda: any(text for text, _ in events))
+                    self.assertEqual(len(asr.files), 1)
+
+    async def test_minimum_first_match_is_immediate_and_skips_quiet_only_for_comparison(self):
+        profile = self.service.authorize(_PEER, True)
+        profile.template = (1.0, 0.0)
+        call = self.service.call(_PEER, lambda: None)
+        settings = replace(_SETTINGS, speaker_match_min_speech_seconds=0.1)
+        voice = VoiceChannel(_ASR(), _TTS(), _Vad(), settings, asr_timeout=1, max_audio_seconds=120)
+        voice.bind_speaker(call)
+        async with voice.connected(_Device(), lambda *_: None, capture_enabled=False):
+            with patch.object(call, "compare", wraps=call.compare) as compare:
+                _feed(voice, _OWNER, 3)
+                _feed(voice, _QUIET)
+                compare.assert_not_called()
+                _feed(voice, _OWNER)
+                compare.assert_called_once_with(_OWNER * 4, profile.template)
                 await _settle(self.service)
-                _feed(voice, _BYSTANDER, 5)
-                _feed(voice, _QUIET, voice._end_frames)
-                self.assertFalse(events)
-                _feed(voice, _OWNER, 4)
-                self.assertFalse(events)
-                _feed(voice, _QUIET, voice._end_frames)
-                await _until(lambda: any(text for text, _ in events))
-                self.assertEqual(events[0], (None, True))
-        log = "\n".join(diagnostic.output)
-        self.assertIn("stage=matching score=0.0000 threshold=0.5000 decision=reject reason=compared", log)
-        self.assertIn("stage=matching score=- threshold=0.5000 decision=accept reason=short_turn", log)
-        self.assertNotIn(_PEER.key, log)
-        self.assertNotIn(_ACCOUNT, log)
+                _feed(voice, _OWNER)
+                self.assertEqual(voice._record, _OWNER * 3 + _QUIET + _OWNER * 2)
+
+    async def test_primed_match_preserves_opening_audio_with_async_or_busy_comparison(self):
+        profile = self.service.authorize(_PEER, True)
+        profile.template = (1.0, 0.0)
+        for busy in (False, True):
+            with self.subTest(busy=busy):
+                call = self.service.call(_PEER, lambda: None)
+                settings = replace(_SETTINGS, speech_frames=15, speaker_match_min_speech_seconds=0.1)
+                voice = VoiceChannel(_ASR(), _TTS(), _Vad(), settings, asr_timeout=1, max_audio_seconds=120)
+                voice.bind_speaker(call)
+                events = []
+                async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
+                    compare_options = {"return_value": None} if busy else {"wraps": call.compare}
+                    with patch.object(call, "compare", **compare_options) as compare:
+                        _feed(voice, _QUIET, 3)
+                        _feed(voice, _BYSTANDER, 11)
+                        _feed(voice, _OWNER, 3)
+                        compare.assert_not_called()
+                        _feed(voice, _OWNER)
+                        compare.assert_called_once_with(_OWNER * 4, profile.template)
+                        self.assertEqual(events, [(None, True)] if busy else [])
+                        await _settle(self.service)
+                        _feed(voice, _OWNER)
+                        self.assertEqual(events, [(None, True)])
+                        self.assertEqual(voice._record, _QUIET * 2 + _BYSTANDER * 11 + _OWNER * 5)
+
+    async def test_rolling_threshold_raises_only_on_third_reject_and_resets(self):
+        cap = nextafter(1.0, 0.0)
+        for base, weak_pass, strong_pass in ((0.35, 0.44, 0.50), (0.98, 0.99, cap), (cap, cap, cap)):
+            with self.subTest(base=base):
+                service = self.service_with(_embed, threshold=base)
+                profile = service.authorize(_PEER, True)
+                profile.template = (1.0, 0.0)
+                call = service.call(_PEER, lambda: None)
+                gate = call.gate(2, match_frames=4)
+                low = nextafter(base, 0.0)
+                strict = min(base + 0.1, cap)
+                scores = [low, None, low, float("nan"), low, None]
+                if weak_pass < strict:
+                    scores.append(weak_pass)
+                scores.append(strong_pass)
+                outcomes = iter(scores + [weak_pass])
+
+                def compare(*_):
+                    job = asyncio.get_running_loop().create_future()
+                    job.set_result(next(outcomes))
+                    return job
+
+                with patch.object(call, "compare", side_effect=compare) as compare_call:
+                    with self.assertLogs("agent_companion.speech.speaker", "DEBUG") as diagnostic:
+                        self.assertIsNone(gate.prime((_OWNER,) * 4, 4))
+                        for index in range(len(scores)):
+                            if index:
+                                for _ in range(7):
+                                    self.assertIsNone(gate.feed(True, _OWNER))
+                            self.assertEqual(compare_call.call_count, index + 1)
+                            self.assertEqual(bool(gate.feed(True, _OWNER)), index == len(scores) - 1)
+                        new_gate = call.gate(2, match_frames=4)
+                        self.assertIsNone(new_gate.prime((_OWNER,) * 4, 4))
+                        self.assertTrue(new_gate.feed(True, _OWNER))
+                used = [float(row.split(" threshold=")[1].split()[0]) for row in diagnostic.output]
+                self.assertEqual(used, [base] * 5 + [strict] * (len(scores) - 5) + [base])
+
+    async def test_timed_out_rolling_high_score_is_ignored_without_changing_reject_count(self):
+        base = 0.35
+        service = self.service_with(_embed, threshold=base)
+        profile = service.authorize(_PEER, True)
+        profile.template = (1.0, 0.0)
+        call = service.call(_PEER, lambda: None)
+        gate = call.gate(32, match_frames=4)
+        loop = asyncio.get_running_loop()
+
+        def completed(score):
+            job = loop.create_future()
+            job.set_result(score)
+            return job
+
+        def advance(count, *, hot=True):
+            for _ in range(count):
+                self.assertIsNone(gate.feed(hot, _OWNER if hot else _QUIET))
+
+        late = loop.create_future()
+        jobs = [completed(0.2), completed(0.2), late, completed(0.2), completed(0.4), completed(0.5)]
+        with patch.object(call, "compare", side_effect=jobs) as compare:
+            with self.assertLogs("agent_companion.speech.speaker", "DEBUG") as diagnostic:
+                self.assertIsNone(gate.prime((_OWNER,) * 4, 4))
+                advance(16)  # 两次明确拒绝，第三次比对开始但未完成。
+                self.assertEqual(compare.call_count, 3)
+                advance(8, hot=False)
+                self.assertEqual(len(diagnostic.output), 2)
+                advance(1, hot=False)  # 第 9 帧时放弃尚未完成的比对。
+                self.assertFalse(late.done())
+                self.assertIn("score=-", diagnostic.output[-1])
+                self.assertIn("decision=uncertain reason=result_late", diagnostic.output[-1])
+                late.set_result(0.95)
+                advance(1, hot=False)  # 迟到的高分不能开启话轮。
+                advance(17)  # 第三次明确拒绝仍用基准；0.4 不再通过提高后的阈值。
+                self.assertEqual(compare.call_count, 6)
+                self.assertTrue(gate.feed(True, _OWNER))
+        used = [float(row.split(" threshold=")[1].split()[0]) for row in diagnostic.output]
+        self.assertEqual(used, [base] * 4 + [base + 0.1] * 2)
 
     async def test_near_two_second_opening_reaches_streaming_asr_without_dropping_first_audio(self):
         profile = self.service.authorize(_PEER, True)
         profile.template = (1.0, 0.0)
         stream, asr = _StreamASR(), _ASR()
-        voice = VoiceChannel(asr, _TTS(), _Vad(), replace(_SETTINGS, silence_seconds=1.0),
-                             streaming=stream, asr_timeout=1, max_audio_seconds=120)
+        settings = replace(_SETTINGS, silence_seconds=1.0, speaker_match_min_speech_seconds=0.8)
+        voice = VoiceChannel(asr, _TTS(), _Vad(), settings, streaming=stream, asr_timeout=1,
+                             max_audio_seconds=120)
         voice.bind_speaker(self.service.call(_PEER, lambda: None))
         events = []
         async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
@@ -684,7 +851,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 profile = self.service.authorize(_PEER, True)
                 profile.template = (1.0, 0.0)
                 asr = _ASR()
-                settings = replace(_SETTINGS, silence_seconds=2.2)
+                settings = replace(_SETTINGS, silence_seconds=2.2, speaker_match_min_speech_seconds=0.8)
                 voice = VoiceChannel(asr, _TTS(), _Vad(), settings, asr_timeout=1, max_audio_seconds=120)
                 voice.bind_speaker(self.service.call(_PEER, lambda: None))
                 events = []
@@ -728,8 +895,8 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                 profile = self.service.authorize(_PEER, True)
                 profile.template = (1.0, 0.0)
                 asr = _ASR()
-                voice = VoiceChannel(asr, _TTS(), _Vad(), replace(_SETTINGS, silence_seconds=0.32),
-                                     asr_timeout=1, max_audio_seconds=120)
+                settings = replace(_SETTINGS, silence_seconds=0.32, speaker_match_min_speech_seconds=0.8)
+                voice = VoiceChannel(asr, _TTS(), _Vad(), settings, asr_timeout=1, max_audio_seconds=120)
                 voice.bind_speaker(self.service.call(_PEER, lambda: None))
                 events = []
                 async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
@@ -777,7 +944,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(route.watch_call(stop))
                     self.assertTrue(route.call_started(stop, voice, check_window=check_window, idle_timeout=1,
                                                        copy_text=False, started_at=datetime.now()))
-                    _feed(voice, _OWNER, 32)
+                    _feed(voice, _OWNER, 13)
                     await _settle(self.service)
                     self.assertFalse(checks)  # 窗口检查只发生在即将实际提交的一刻
                     _feed(voice, _OWNER)
@@ -795,7 +962,8 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         voice = VoiceChannel(_ASR(), _TTS(), _Vad(), _SETTINGS, asr_timeout=1, max_audio_seconds=120)
         voice.bind_speaker(self.service.call(_PEER, self.fail))
         async with voice.connected(_Device(), self.fail, capture_enabled=False):
-            _feed(voice, _BYSTANDER, 32)
+            _feed(voice, _BYSTANDER, 13)
+            self.assertIsNotNone(self.service._job)
             _feed(voice, _BYSTANDER, missed=True)
             await _settle(self.service)
             _feed(voice, _BYSTANDER, 15)
@@ -815,7 +983,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         events = []
         async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
             with self.assertLogs("agent_companion.speech.speaker", "WARNING") as diagnostic:
-                _feed(voice, _OWNER, 32)
+                _feed(voice, _OWNER, 13)
                 await _settle(self.service)
             _feed(voice, _OWNER)
             _feed(voice, _QUIET, voice._end_frames)
@@ -838,7 +1006,7 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         voice.bind_speaker(self.service.call(_PEER, self.fail))
         events = []
         async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
-            _feed(voice, _BYSTANDER, 32)
+            _feed(voice, _BYSTANDER, 13)
             try:
                 self.assertTrue(await asyncio.to_thread(started.wait, 1))
                 profile.clear()

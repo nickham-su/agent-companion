@@ -178,6 +178,7 @@ class VoiceChannel:
         self._opening_gate: OpeningGate | None = None
         self._enrollment: EnrollmentTurn | None = None
         self._preroll: deque[bytes] = deque(maxlen=settings.speech_frames + 3)
+        self._speaker_match_frames = silence_frames(settings.speaker_match_min_speech_seconds, strict=True)
         pause = settings.segment_pause_seconds
         self._end_frames = silence_frames(settings.silence_seconds, strict=pause is not None)
         self._segment_frames = (silence_frames(pause, strict=True)
@@ -482,6 +483,12 @@ class VoiceChannel:
                    " queue_overwrites_total=%d lock_misses_total=%d invalid_frames_total=%d",
                    dropped_turn, *self._capture.loss_totals())
 
+    def _resolve_opening(self, buffered: tuple[AudioFrame, ...] | None) -> None:
+        if buffered is not None:
+            self._opening_gate = None
+            if buffered:
+                self._begin_turn(buffered)
+
     def _process(self, missed: bool, hot: bool, pcm: bytes) -> None:
         if self._ignoring_tail:
             # 不再记录尾音，但它仍属于原话轮；缺帧不视为静默。
@@ -542,11 +549,7 @@ class VoiceChannel:
             return  # 缺口可能在本帧内部；不能用它结束话轮或拼入后续录音。
         if not self._speaking:
             if self._opening_gate is not None:
-                buffered = self._opening_gate.feed(hot, pcm)
-                if buffered is not None:
-                    self._opening_gate = None
-                    if buffered:
-                        self._begin_turn(buffered)
+                self._resolve_opening(self._opening_gate.feed(hot, pcm))
                 return
             if self._discard_gap:
                 self._quiet_frames = 0 if hot else self._quiet_frames + 1
@@ -559,16 +562,16 @@ class VoiceChannel:
                 self._preroll.append(pcm)
             self._hot_frames = self._hot_frames + 1 if hot else 0
             if self._hot_frames >= self._settings.speech_frames:
-                gate = self._speaker.gate(self._end_frames) if self._speaker and not self._discard_gap else None
+                gate = (self._speaker.gate(self._end_frames, match_frames=self._speaker_match_frames)
+                        if self._speaker and not self._discard_gap else None)
                 if gate is None:
                     self._begin_turn()
                 else:
                     self._opening_gate = gate
-                    first = len(self._preroll) - self._hot_frames
-                    for index, frame in enumerate(self._preroll):
-                        gate.feed(index >= first, frame)  # 初始至多 15 帧人声，尚不足一次比对。
+                    buffered = gate.prime(self._preroll, self._hot_frames)
                     self._preroll.clear()
                     self._hot_frames = 0
+                    self._resolve_opening(buffered)
             return
         self._quiet_frames = 0 if hot else self._quiet_frames + 1
         self._collect_speaker_frame(hot, pcm)

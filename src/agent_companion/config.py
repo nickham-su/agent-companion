@@ -265,6 +265,7 @@ class VoiceSettings:
     segment_pause_seconds: float | None = None
     speaker_model: Path | None = None
     speaker_reject_threshold: float | None = None
+    speaker_match_min_speech_seconds: float = 0.4
 
     def __post_init__(self) -> None:
         for name in ("input_device", "output_device"):
@@ -283,6 +284,9 @@ class VoiceSettings:
             raise ConfigError("voice.speaker_model 和 voice.speaker_reject_threshold 必须一起配置")
         if threshold is not None and not (type(threshold) in (int, float) and -1 < threshold < 1):
             raise ConfigError("voice.speaker_reject_threshold 必须是 (-1, 1) 内的有限数值")
+        match_seconds = self.speaker_match_min_speech_seconds
+        if not (type(match_seconds) in (int, float) and 0.1 <= match_seconds <= 1.0):
+            raise ConfigError("voice.speaker_match_min_speech_seconds 必须是 [0.1, 1.0] 内的有限数值")
         if type(self.speech_frames) is not int or not 1 <= self.speech_frames <= 15:
             raise ConfigError("voice.speech_frames 必须是 1–15 之间的整数")
         if self.silence_seconds > 10:

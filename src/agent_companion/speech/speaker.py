@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 from array import array
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from hashlib import file_digest, sha256
 import logging
-from math import isfinite, sqrt
+from math import isfinite, nextafter, sqrt
 from pathlib import Path
 from sys import byteorder
 from typing import TYPE_CHECKING, TypeVar
@@ -23,11 +23,13 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 CAMPP_MODEL = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 _CAMPP_SHA256 = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
-_MATCH_FRAMES = silence_frames(0.8)
 _MATCH_SPAN = 2 * INPUT_RATE // INPUT_FRAMES  # 只取落在最近 2 秒内的完整帧。
 _MATCH_STRIDE = silence_frames(0.25)
 # 含前导和推理期间新增帧的补送音频仍短于流式 ASR 的 5 秒发送缓冲。
 _MATCH_LAG = 9  # 288 ms
+_MATCH_REJECT_LIMIT = 3
+_MATCH_THRESHOLD_INCREASE = 0.1
+_MAX_MATCH_THRESHOLD = nextafter(1.0, 0.0)
 _MIN_TURN = silence_frames(2)
 _MAX_TURN = 4 * INPUT_RATE // INPUT_FRAMES
 _MIN_TOTAL_SECONDS = 10
@@ -56,8 +58,10 @@ def _similarity(left: Embedding, right: Embedding) -> float:
 
 def _log_comparison(stage: str, threshold: float, decision: str, reason: str, score: float | None = None) -> None:
     if _LOG.isEnabledFor(logging.DEBUG):
-        _LOG.debug("speaker comparison; stage=%s score=%s threshold=%.4f decision=%s reason=%s",
-                   stage, "-" if score is None else f"{score:.4f}", threshold, decision, reason)
+        # 通话门槛可能接近 1，保留实际比较值，避免四舍五入成 1。
+        threshold_text = str(threshold) if stage == "matching" else f"{threshold:.4f}"
+        _LOG.debug("speaker comparison; stage=%s score=%s threshold=%s decision=%s reason=%s",
+                   stage, "-" if score is None else f"{score:.4f}", threshold_text, decision, reason)
 
 
 def _matches_enrollment_sample(left: Embedding, right: Embedding, threshold: float) -> bool:
@@ -338,16 +342,16 @@ class CallSpeaker:
     def extract(self, frames: tuple[bytes, ...]) -> asyncio.Task[Embedding | None] | None:
         return self._service.submit(lambda: self._service.extract(b"".join(frames)))
 
-    def gate(self, end_frames: int) -> OpeningGate | None:
+    def gate(self, end_frames: int, *, match_frames: int) -> OpeningGate | None:
         profile = self.profile
         if not self.can_match() or profile.template is None:
             return None
-        return OpeningGate(self, profile.revision, profile.template, end_frames)
+        return OpeningGate(self, profile.revision, profile.template, end_frames, match_frames)
 
     def compare(self, pcm: bytes, template: Embedding) -> asyncio.Task[float | None] | None:
         return self._service.submit(lambda: self._service.match(pcm, template))
 
-    def decision(self, revision: int, score: float | None) -> bool | None:
+    def decision(self, revision: int, score: float | None, *, threshold: float) -> bool | None:
         if score is None or not isfinite(score) or not self.valid(revision):
             return None
         if not self.profile.effective:
@@ -358,7 +362,7 @@ class CallSpeaker:
                 return None
             self.profile.effective = True
             self._on_effective()
-        return score >= self.threshold
+        return score >= threshold
 
 
 @dataclass(slots=True)
@@ -371,15 +375,23 @@ class _Window:
 class OpeningGate:
     """开口前只暂存帧；拒绝后用最近人声继续滚动，不依赖两人间的静音。"""
 
-    def __init__(self, call: CallSpeaker, revision: int, template: Embedding, end_frames: int) -> None:
+    def __init__(self, call: CallSpeaker, revision: int, template: Embedding,
+                 end_frames: int, match_frames: int) -> None:
         self._call, self._revision, self._template = call, revision, template
-        self._end_frames = end_frames
+        self._end_frames, self._match_frames = end_frames, match_frames
         self._frames: deque[tuple[int, bool, bytes]] = deque(maxlen=_MATCH_SPAN + _MATCH_LAG + 3)
-        self._hot: deque[int] = deque(maxlen=_MATCH_FRAMES)
+        self._hot: deque[int] = deque(maxlen=match_frames)
         self._position = self._quiet = 0
         self._window: _Window | None = None
-        self._rejected_at = self._last_attempt = 0
-        self._long = self._reported_sparse = False
+        self._rejected_at = self._last_attempt = self._reject_count = 0
+        self._reported_sparse = False
+
+    @property
+    def _threshold(self) -> float:
+        base = self._call.threshold
+        if self._reject_count < _MATCH_REJECT_LIMIT:
+            return base
+        return min(base + _MATCH_THRESHOLD_INCREASE, _MAX_MATCH_THRESHOLD)
 
     def _audio(self, start: int) -> tuple[AudioFrame, ...]:
         return tuple((hot, pcm) for index, hot, pcm in self._frames if index >= start)
@@ -391,14 +403,27 @@ class OpeningGate:
             start = max(start, self._rejected_at + 1)
         return self._audio(start)
 
+    def _append(self, hot: bool, pcm: bytes) -> None:
+        self._position += 1
+        self._frames.append((self._position, hot, pcm))
+        if hot:
+            self._hot.append(self._position)
+        self._quiet = 0 if hot else self._quiet + 1
+
+    def prime(self, frames: Collection[bytes], speech_frames: int) -> tuple[AudioFrame, ...] | None:
+        """整个预录缓存只判定一次，推理等待仅从真实开口判定后算起。"""
+        opening_at = len(frames) - speech_frames + 1
+        for index, pcm in enumerate(frames, 1):
+            self._append(index >= opening_at, pcm)
+        return self._evaluate(opening_at=opening_at)
+
     def feed(self, hot: bool, pcm: bytes) -> tuple[AudioFrame, ...] | None:
         """None 继续等帧；空元组拒绝整轮；非空元组进入原有收音管线。"""
-        self._position += 1
+        self._append(hot, pcm)
+        return self._evaluate()
+
+    def _evaluate(self, *, opening_at: int | None = None) -> tuple[AudioFrame, ...] | None:
         here = self._position
-        self._frames.append((here, hot, pcm))
-        if hot:
-            self._hot.append(here)
-        self._quiet = 0 if hot else self._quiet + 1
         ended = bool(self._hot) and self._quiet >= self._end_frames
         if not self._call.valid(self._revision):
             return self._uncertain(1) or (() if ended else None)
@@ -414,48 +439,49 @@ class OpeningGate:
                 else:
                     score = window.job.result()
                     reason = "compared" if score is not None and isfinite(score) else "score_unavailable"
-                accepted = self._call.decision(self._revision, score)
+                threshold = self._threshold
+                accepted = self._call.decision(self._revision, score, threshold=threshold)
                 decision = "accept" if accepted is True else "reject" if accepted is False else "uncertain"
                 if accepted is None and reason == "compared":
                     reason = "invalidated"
-                _log_comparison("matching", self._call.threshold, decision, reason, score)
+                _log_comparison("matching", threshold, decision, reason, score)
                 if self._call.closed:
                     return ()
                 if accepted is True:
                     return self._audio(window.first)
                 if accepted is False:
                     self._rejected_at = window.last
+                    self._reject_count += 1
                 elif not self._rejected_at:
                     return self._audio(window.first)
             else:
                 return None
 
         if ended:
-            if self._long or self._rejected_at:
-                return ()
-            _log_comparison("matching", self._call.threshold, "accept", "short_turn")
-            return self._audio(1)
-        if not hot or len(self._hot) < _MATCH_FRAMES or here - self._last_attempt < _MATCH_STRIDE:
+            if len(self._hot) < self._match_frames:
+                _log_comparison("matching", self._threshold, "reject", "insufficient_speech")
+            return ()
+        if (self._quiet or len(self._hot) < self._match_frames
+                or (self._last_attempt and here - self._last_attempt < _MATCH_STRIDE)):
             return None
-        self._long = True
         first = self._hot[0]
         if here - first >= _MATCH_SPAN:
             # 有效帧过于稀疏，无法在近期确认说话人。
             if self._rejected_at:
                 if not self._reported_sparse:
-                    _log_comparison("matching", self._call.threshold, "uncertain", "sparse_after_reject")
+                    _log_comparison("matching", self._threshold, "uncertain", "sparse_after_reject")
                     self._reported_sparse = True
                 return None  # 已明确拒绝，只等新的有效比对，不能用兜底重新开口。
-            _log_comparison("matching", self._call.threshold, "accept", "sparse_speech")
+            _log_comparison("matching", self._threshold, "accept", "sparse_speech")
             return self._audio(here - _MATCH_SPAN)
         # 首次判定保留 64ms 前导；滚动判定只交接命中窗口与推理期间的新帧。
         self._reported_sparse = False
         self._last_attempt = here
-        start = first if self._rejected_at else max(1, first - 2)
+        start = first if self._rejected_at else max(1, (opening_at or first) - 2)
         audio = self._audio(first)
         job = self._call.compare(b"".join(frame for voiced, frame in audio if voiced), self._template)
         if job is None:
-            _log_comparison("matching", self._call.threshold, "uncertain" if self._rejected_at else "accept",
+            _log_comparison("matching", self._threshold, "uncertain" if self._rejected_at else "accept",
                             "inference_busy")
             return None if self._rejected_at else self._audio(start)
         self._window = _Window(start, here, job)
