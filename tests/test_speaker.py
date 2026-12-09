@@ -35,13 +35,14 @@ from agent_companion.runtime.sqlite_access import SQLiteAccess
 from agent_companion.runtime.tools import ToolContext, Tools
 from agent_companion.session_scheduler import SessionSchedulers
 from agent_companion.speech.speaker import CAMPP_MODEL, CampPlus, SpeakerProfiles
-from agent_companion.speech.vad import INPUT_FRAMES
+from agent_companion.speech.vad import INPUT_FRAMES, INPUT_RATE
 from agent_companion.speech.voice import VoiceChannel
 from agent_companion.storage.sqlite import FeishuBindingError, History, Summary, _SCHEMA
 
 from test_bailian_speech import _opus
 from test_message_support import PNG_BYTES, PNG_URL, image_workspace, tool_calls
 from test_voice import _ASR, _Device, _SETTINGS, _TTS, _Vad, _reply, _until
+from test_voice_segments import _ASR as _SegmentASR
 from test_voice_stream import _StreamASR
 
 
@@ -60,6 +61,30 @@ def _embed(pcm):
 def _feed(channel, pcm, count=1, *, missed=False):
     for _ in range(count):
         channel._process(missed, pcm != _QUIET, pcm)
+
+
+def _frame(index):
+    return pack("<h", index) * INPUT_FRAMES
+
+
+def _opening_hot(index):
+    return index not in (1, 2, 3, 7, 17, 23, 28, 34)
+
+
+def _comparison_scores(*scores):
+    scores = iter(scores)
+
+    def compare(*_):
+        job = asyncio.get_running_loop().create_future()
+        job.set_result(next(scores))
+        return job
+
+    return Mock(side_effect=compare)
+
+
+def _read_wav(file):
+    with wave.open(BytesIO(file.data), "rb") as wav:
+        return wav.readframes(wav.getnframes())
 
 
 async def _settle(service):
@@ -647,7 +672,8 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                             with wave.open(BytesIO(file.files[0].data), "rb") as wav:
                                 audio = wav.readframes(wav.getnframes())
                         self.assertIn(_OWNER * 4, audio)
-                        self.assertNotIn(_BYSTANDER * 32, audio)
+                        # 命中窗口最多 12 帧旁人，回补最多再加 25 帧。
+                        self.assertLessEqual(audio.count(_BYSTANDER), 37)
                         self.assertEqual(sum(item.message.text == "声音匹配已生效。" for item in recorded), 1)
 
     async def test_short_utterance_does_not_interrupt_or_transcribe_with_matching(self):
@@ -818,6 +844,130 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
         used = [float(row.split(" threshold=")[1].split()[0]) for row in diagnostic.output]
         self.assertEqual(used, [base] * 4 + [base + 0.1] * 2)
 
+    async def test_backfill_starts_at_most_one_window_before_the_exact_rolling_hit(self):
+        profile = self.service.authorize(_PEER, True)
+        profile.template = (1.0, 0.0)
+        expected_windows = ((18, 4), (26, 12), (35, 20))
+        for attempt, (matched_at, original_start, asr_start) in enumerate(
+                ((18, 2, 2), (26, 12, 1), (35, 20, 7)), 1):
+            with self.subTest(attempt=attempt):
+                call = self.service.call(_PEER, lambda: None)
+                compare = _comparison_scores(*([0.0] * (attempt - 1)), 0.95)
+                gate = call.gate(4, match_frames=13)
+                with patch.object(call, "compare", compare):
+                    self.assertIsNone(gate.prime(tuple(_frame(i) for i in range(1, 7)), 3))
+                    for i in range(7, matched_at + 1):
+                        self.assertIsNone(gate.feed(_opening_hot(i), _frame(i)))
+                    result = gate.feed(_opening_hot(matched_at + 1), _frame(matched_at + 1))
+                self.assertEqual(result.frames, tuple((_opening_hot(i), _frame(i))
+                                                      for i in range(original_start, matched_at + 2)))
+                self.assertEqual(result.lead_in, b"".join(_frame(i) for i in range(asr_start, original_start)))
+                self.assertEqual([args.args[0] for args in compare.call_args_list], [
+                    b"".join(_frame(i) for i in range(first, last + 1) if _opening_hot(i))
+                    for last, first in expected_windows[:attempt]
+                ])
+
+    async def test_backfill_reaches_all_asr_modes_without_replaying_frames_and_respects_capacity(self):
+        profile = self.service.authorize(_PEER, True)
+        profile.template = (1.0, 0.0)
+        for mode in ("file", "stream", "segments"):
+            for cap, expected_recording in ((120, tuple(range(1, 31))),
+                                            (10 * INPUT_FRAMES / INPUT_RATE, tuple(range(12, 22))),
+                                            (18 * INPUT_FRAMES / INPUT_RATE, tuple(range(10, 28)))):
+                with self.subTest(mode=mode, cap=cap):
+                    file, stream = _ASR(), _StreamASR() if mode == "stream" else None
+                    settings = replace(_SETTINGS, silence_seconds=0.128,
+                                       segment_pause_seconds=0.064 if mode == "segments" else None)
+                    voice = VoiceChannel(file, _TTS(), _Vad(), settings, streaming=stream,
+                                         asr_timeout=1, max_audio_seconds=cap)
+                    call = self.service.call(_PEER, lambda: None)
+                    voice.bind_speaker(call)
+                    events = []
+                    async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
+                        with (patch.object(call, "compare", _comparison_scores(0.0, 0.95)),
+                              patch.object(voice._output, "interrupt", wraps=voice._output.interrupt) as interrupt):
+                            # 采集缺口之前的 PCM 不能进入之后候选的回补。
+                            _feed(voice, _BYSTANDER, 3)
+                            _feed(voice, _BYSTANDER, missed=True)
+                            _feed(voice, _QUIET, voice._end_frames)
+                            for i in range(1, 27):
+                                voice._process(False, _opening_hot(i), _frame(i))
+                            interrupt.assert_not_called()
+                            with patch.object(voice, "_process", wraps=voice._process) as process:
+                                voice._process(False, True, _frame(27))
+                            self.assertEqual([args.args[2] for args in process.call_args_list],
+                                             [_frame(27)] + [_frame(i) for i in range(12, 28)])
+                            interrupt.assert_called_once()
+                            self.assertEqual(events, [(None, True)])
+                            for i in range(28, 31):
+                                voice._process(False, False, _frame(i))
+                            self.assertTrue(voice._input_active)
+                            voice._process(False, False, _frame(31))
+                            await _until(lambda: any(text for text, _ in events))
+                    audio = b"".join(stream.calls[0]) if stream else _read_wav(file.files[0])
+                    self.assertEqual(len(audio), len(expected_recording) * len(_OWNER))
+                    self.assertTrue(audio == b"".join(_frame(i) for i in expected_recording))
+
+    async def test_stream_backfill_counts_toward_five_second_pending_pcm_limit(self):
+        profile = self.service.authorize(_PEER, True)
+        profile.template = (1.0, 0.0)
+        call = self.service.call(_PEER, lambda: None)
+        voice = VoiceChannel(_ASR(), _TTS(), _Vad(), _SETTINGS, streaming=_StreamASR(),
+                             asr_timeout=1, max_audio_seconds=120)
+        voice.bind_speaker(call)
+        async with voice.connected(_Device(), lambda *_: None, capture_enabled=False):
+            # 不让出事件循环，模拟 ASR 还没有消费任何待发 PCM。
+            compare = _comparison_scores(0.0, 0.95)
+            with (patch.object(call, "compare", compare),
+                  patch.object(voice, "_begin_turn", wraps=voice._begin_turn) as begin):
+                for _ in range(3 * voice._speaker_match_frames):
+                    _feed(voice, _OWNER)
+                    if voice._stream_turn is not None:
+                        break
+            self.assertEqual(compare.call_count, 2)
+            begin.assert_called_once()
+            opening = begin.call_args.args[0]
+            self.assertTrue(opening.lead_in)
+            turn = voice._stream_turn
+            room = 5 * INPUT_RATE // INPUT_FRAMES - len(opening.frames) - len(opening.lead_in) // len(_OWNER)
+            _feed(voice, _OWNER, room)
+            self.assertFalse(turn.aborted.done())
+            with self.assertLogs("agent_companion.speech.voice", "WARNING") as diagnostic:
+                _feed(voice, _OWNER)
+            self.assertIn("buffer full", diagnostic.output[0])
+            self.assertTrue(turn.aborted.done())
+            self.assertIsNone(voice._stream_turn)
+
+    async def test_segment_backfill_does_not_advance_cut_and_only_repeats_after_failed_transcription(self):
+        profile = self.service.authorize(_PEER, True)
+        profile.template = (1.0, 0.0)
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                asr = _SegmentASR(["" if retry else "前段", "尾段"])
+                settings = replace(_SETTINGS, silence_seconds=0.128, segment_pause_seconds=0.064)
+                voice = VoiceChannel(asr, _TTS(), _Vad(), settings, asr_timeout=1, max_audio_seconds=120)
+                call = self.service.call(_PEER, lambda: None)
+                voice.bind_speaker(call)
+                events = []
+                async with voice.connected(_Device(), lambda *event: events.append(event), capture_enabled=False):
+                    with patch.object(call, "compare", _comparison_scores(0.0, 0.95)):
+                        for i in range(1, 28):
+                            voice._process(False, _opening_hot(i), _frame(i))
+                    # 命中起点为 12；录到第 323 帧时恰好有 312 帧主录音，不足 10 秒。
+                    for i in range(28, 324):
+                        voice._process(False, i < 322, _frame(i))
+                    self.assertEqual(voice._pending, 0)
+                    self.assertFalse(asr.pcm)
+                    for i, hot in ((324, True), (325, False), (326, False)):
+                        voice._process(False, hot, _frame(i))
+                    await _until(lambda: len(asr.pcm) == 1 and voice._pending == 0)
+                    self.assertTrue(asr.pcm[0] == b"".join(_frame(i) for i in range(1, 327)))
+                    for i in range(327, 334):
+                        voice._process(False, i < 330, _frame(i))
+                    await _until(lambda: any(text for text, _ in events))
+                start = 1 if retry else 327
+                self.assertTrue(asr.pcm[1] == b"".join(_frame(i) for i in range(start, 333)))
+
     async def test_near_two_second_opening_reaches_streaming_asr_without_dropping_first_audio(self):
         profile = self.service.authorize(_PEER, True)
         profile.template = (1.0, 0.0)
@@ -884,8 +1034,8 @@ class SpeakerTest(unittest.IsolatedAsyncioTestCase):
                     if rejected:
                         with wave.open(BytesIO(asr.files[0].data), "rb") as wav:
                             audio = wav.readframes(wav.getnframes())
-                        self.assertTrue(audio.startswith(_BYSTANDER + _OWNER * 25))
-                        self.assertNotIn(_BYSTANDER * 25, audio)
+                        self.assertTrue(audio.startswith(_QUIET * 25 + _BYSTANDER + _OWNER * 25))
+                        self.assertEqual(audio.count(_BYSTANDER), 1)
 
     async def test_rolling_uncertain_result_on_silence_does_not_reopen_rejected_turn(self):
         for new_speech in (False, True):

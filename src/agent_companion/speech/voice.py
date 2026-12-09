@@ -17,7 +17,7 @@ from .asr import MAX_AUDIO_BYTES, AsrError, AudioFile, FileASR, StreamingASR, St
 from .audio import AudioDevice, AudioFormat
 from .hotwords import HotwordSnapshot
 from .playback import VoiceOutput
-from .speaker import AudioFrame, CallSpeaker, EnrollmentTurn, OpeningGate
+from .speaker import CallSpeaker, EnrollmentTurn, OpeningAudio, OpeningGate
 from .tts import StreamingTTS
 from .vad import INPUT_BYTES, INPUT_RATE, SAMPLE_BYTES, VoiceDetector, VoiceSetupError, silence_frames
 from .voice_hotwords import CallHotwords
@@ -281,7 +281,7 @@ class VoiceChannel:
         elif hot:
             turn.append(pcm)
 
-    def _begin_turn(self, buffered: tuple[AudioFrame, ...] | None = None) -> None:
+    def _begin_turn(self, opening: OpeningAudio | None = None) -> None:
         if self._io_stopped:
             return
         self._speaking = True
@@ -296,7 +296,13 @@ class VoiceChannel:
         if self._io_stopped:  # 开口事件本身可能同步发现通话已经解绑。
             return
         if not self._discard_gap:
-            if buffered is None and self._speaker is not None:
+            lead_in = b""
+            if opening is not None and opening.lead_in:
+                # 有限容量优先留给原本已缓存的音频；只补紧邻命中窗口的整帧。
+                room = self._max_recording_bytes // INPUT_BYTES - len(opening.frames)
+                if room > 0:
+                    lead_in = opening.lead_in[-room * INPUT_BYTES:]
+            if opening is None and self._speaker is not None:
                 self._enrollment = self._speaker.enrollment()
                 if self._enrollment is not None:
                     for pcm in tuple(self._preroll)[-self._hot_frames:]:
@@ -310,12 +316,12 @@ class VoiceChannel:
             elif self._segment_frames is None:
                 self._record = bytearray()
             else:
-                self._segment_turn = SegmentedTurn()
+                self._segment_turn = SegmentedTurn(lead_in=lead_in, recorded_bytes=len(lead_in))
             if interrupted:
                 # 整轮文件路径此时的 bytearray 尚为空，不按真假值选择。
                 self._interrupted_turn = (self._record if self._record is not None else
                                           self._stream_turn or self._segment_turn)
-            if buffered is None:
+            if opening is None:
                 preroll = b"".join(self._preroll)
                 speech_bytes = self._hot_frames * INPUT_BYTES
                 # 上限太短时先放入已确认的人声，不让开口前的静默占满。
@@ -323,6 +329,9 @@ class VoiceChannel:
                 lead_in = min(first_speech, max(0, self._max_recording_bytes - speech_bytes))
                 self._record_audio(preroll[first_speech - lead_in:], hot=True)
             else:
+                if lead_in and self._segment_turn is None:
+                    self._record_audio(lead_in, hot=False)
+                buffered = opening.frames
                 heard_voice = False
                 for hot, pcm in buffered:
                     heard_voice |= hot
@@ -483,11 +492,11 @@ class VoiceChannel:
                    " queue_overwrites_total=%d lock_misses_total=%d invalid_frames_total=%d",
                    dropped_turn, *self._capture.loss_totals())
 
-    def _resolve_opening(self, buffered: tuple[AudioFrame, ...] | None) -> None:
-        if buffered is not None:
+    def _resolve_opening(self, opening: OpeningAudio | None) -> None:
+        if opening is not None:
             self._opening_gate = None
-            if buffered:
-                self._begin_turn(buffered)
+            if opening.frames:
+                self._begin_turn(opening)
 
     def _process(self, missed: bool, hot: bool, pcm: bytes) -> None:
         if self._ignoring_tail:
@@ -568,10 +577,10 @@ class VoiceChannel:
                     self._begin_turn()
                 else:
                     self._opening_gate = gate
-                    buffered = gate.prime(self._preroll, self._hot_frames)
+                    opening = gate.prime(self._preroll, self._hot_frames)
                     self._preroll.clear()
                     self._hot_frames = 0
-                    self._resolve_opening(buffered)
+                    self._resolve_opening(opening)
             return
         self._quiet_frames = 0 if hot else self._quiet_frames + 1
         self._collect_speaker_frame(hot, pcm)

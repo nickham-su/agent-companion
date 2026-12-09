@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 @dataclass(slots=True, eq=False)
 class SegmentedTurn:
     pcm: bytearray = field(default_factory=bytearray)
+    lead_in: bytes = b""  # 计入录音硬上限，但不算作提前分段所需的 10 秒。
     asr_owner: UUID = field(default_factory=uuid4, init=False, repr=False)
     endpoint_at: float | None = None  # 长静默确认时间，仅用于日志计时。
     recorded_bytes: int = 0  # 累计收录的样本；成功识别、分段和补交都不重置。
@@ -30,18 +31,20 @@ class SegmentedTurn:
         return self.recorded_bytes == limit
 
     def snapshot(self, end: int) -> bytes:
-        return bytes(memoryview(self.pcm)[:end])
+        return b"".join((self.lead_in, memoryview(self.pcm)[:end]))
 
     def accept(self, end: int, text: str) -> None:
         self.parts.append(text)
         # 请求期间仍在录音。只移除该请求成功覆盖的前缀，保留其后的每个样本。
         del self.pcm[:end]
+        self.lead_in = b""
         self.speech_end = max(0, self.speech_end - end)
         self.retry = False
 
     def discard(self) -> None:
         self.discarded = True
         self.pcm.clear()
+        self.lead_in = b""
         self.parts.clear()
         self.speech_end = 0
         self.retry = False

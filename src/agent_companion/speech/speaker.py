@@ -372,6 +372,12 @@ class _Window:
     job: asyncio.Task[float | None]
 
 
+@dataclass(frozen=True, slots=True)
+class OpeningAudio:
+    frames: tuple[AudioFrame, ...] = ()
+    lead_in: bytes = b""  # 仅提交转写，不参与话轮判定。
+
+
 class OpeningGate:
     """开口前只暂存帧；拒绝后用最近人声继续滚动，不依赖两人间的静音。"""
 
@@ -410,23 +416,24 @@ class OpeningGate:
             self._hot.append(self._position)
         self._quiet = 0 if hot else self._quiet + 1
 
-    def prime(self, frames: Collection[bytes], speech_frames: int) -> tuple[AudioFrame, ...] | None:
+    def prime(self, frames: Collection[bytes], speech_frames: int) -> OpeningAudio | None:
         """整个预录缓存只判定一次，推理等待仅从真实开口判定后算起。"""
         opening_at = len(frames) - speech_frames + 1
         for index, pcm in enumerate(frames, 1):
             self._append(index >= opening_at, pcm)
         return self._evaluate(opening_at=opening_at)
 
-    def feed(self, hot: bool, pcm: bytes) -> tuple[AudioFrame, ...] | None:
-        """None 继续等帧；空元组拒绝整轮；非空元组进入原有收音管线。"""
+    def feed(self, hot: bool, pcm: bytes) -> OpeningAudio | None:
+        """None 继续等帧；没有 frames 的结果拒绝整轮。"""
         self._append(hot, pcm)
         return self._evaluate()
 
-    def _evaluate(self, *, opening_at: int | None = None) -> tuple[AudioFrame, ...] | None:
+    def _evaluate(self, *, opening_at: int | None = None) -> OpeningAudio | None:
         here = self._position
         ended = bool(self._hot) and self._quiet >= self._end_frames
         if not self._call.valid(self._revision):
-            return self._uncertain(1) or (() if ended else None)
+            buffered = self._uncertain(1)
+            return OpeningAudio(buffered or ()) if buffered or ended else None
 
         window = self._window
         if window is not None:
@@ -446,21 +453,26 @@ class OpeningGate:
                     reason = "invalidated"
                 _log_comparison("matching", threshold, decision, reason, score)
                 if self._call.closed:
-                    return ()
+                    return OpeningAudio()
                 if accepted is True:
-                    return self._audio(window.first)
+                    lead_in = b""
+                    if self._rejected_at:
+                        # 首次不确定会直接放行；只有曾明确拒绝才可能滚动至后续命中。
+                        start = window.first - self._match_frames
+                        lead_in = b"".join(pcm for index, _, pcm in self._frames if start <= index < window.first)
+                    return OpeningAudio(self._audio(window.first), lead_in)
                 if accepted is False:
                     self._rejected_at = window.last
                     self._reject_count += 1
                 elif not self._rejected_at:
-                    return self._audio(window.first)
+                    return OpeningAudio(self._audio(window.first))
             else:
                 return None
 
         if ended:
             if len(self._hot) < self._match_frames:
                 _log_comparison("matching", self._threshold, "reject", "insufficient_speech")
-            return ()
+            return OpeningAudio()
         if (self._quiet or len(self._hot) < self._match_frames
                 or (self._last_attempt and here - self._last_attempt < _MATCH_STRIDE)):
             return None
@@ -473,8 +485,8 @@ class OpeningGate:
                     self._reported_sparse = True
                 return None  # 已明确拒绝，只等新的有效比对，不能用兜底重新开口。
             _log_comparison("matching", self._threshold, "accept", "sparse_speech")
-            return self._audio(here - _MATCH_SPAN)
-        # 首次判定保留 64ms 前导；滚动判定只交接命中窗口与推理期间的新帧。
+            return OpeningAudio(self._audio(here - _MATCH_SPAN))
+        # 首次判定保留 64ms 前导；滚动判定按命中窗口回放话轮，另补转写前导。
         self._reported_sparse = False
         self._last_attempt = here
         start = first if self._rejected_at else max(1, (opening_at or first) - 2)
@@ -483,6 +495,6 @@ class OpeningGate:
         if job is None:
             _log_comparison("matching", self._threshold, "uncertain" if self._rejected_at else "accept",
                             "inference_busy")
-            return None if self._rejected_at else self._audio(start)
+            return None if self._rejected_at else OpeningAudio(self._audio(start))
         self._window = _Window(start, here, job)
         return None
