@@ -11,7 +11,7 @@ from agent_companion.protocol import (DeliveryStatus, Message, MessageDelivery, 
                                       TextDelta, ToolCall, ToolReady)
 from agent_companion.runtime.end_run import END_RUN_TOOL_NAME
 from agent_companion.runtime.subtasks import DELEGATE_TOOL_NAME, demo_roles
-from agent_companion.runtime.timers import CANCEL_TIMER_TOOL_NAME, SET_TIMER_TOOL_NAME, Timers
+from agent_companion.runtime.timers import CANCEL_TIMER_TOOL_NAME, LIST_TIMERS_TOOL_NAME, SET_TIMER_TOOL_NAME, Timers
 from agent_companion.runtime.tools import ToolContext, Tools
 from agent_companion.session_scheduler import SessionScheduler, SessionSchedulers
 from agent_companion.storage.sqlite import History
@@ -20,10 +20,13 @@ from test_message_support import tool_calls
 
 @dataclass
 class _Handle:
-    when: float
+    deadline: float
     callback: object
     args: tuple
     cancelled: bool = False
+
+    def when(self):
+        return self.deadline
 
     def cancel(self):
         self.cancelled = True
@@ -34,6 +37,9 @@ class _Clock:
         self.now = 0.0
         self.handles = []
 
+    def time(self):
+        return self.now
+
     def call_later(self, delay, callback, *args):
         handle = _Handle(self.now + delay, callback, args)
         self.handles.append(handle)
@@ -41,8 +47,8 @@ class _Clock:
 
     def advance(self, seconds):
         self.now += seconds
-        due = sorted((h for h in self.handles if h.when <= self.now), key=lambda h: h.when)
-        self.handles = [h for h in self.handles if h.when > self.now]
+        due = sorted((h for h in self.handles if h.when() <= self.now), key=lambda h: h.when())
+        self.handles = [h for h in self.handles if h.when() > self.now]
         for handle in due:
             if not handle.cancelled:
                 handle.callback(*handle.args)
@@ -103,6 +109,49 @@ class TimerTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(timers.close)
         revoke = scheduler.bind(batches.append, on_revoke=timers.close if close_on_unbind else None)
         return Tools(timers.tools), scheduler, revoke, batches
+
+    async def test_list_validates_no_required_parameters_and_optional_cursor(self):
+        tools, _, _, _ = self.make_tools()
+        self.assertEqual(await _execute(tools, LIST_TIMERS_TOOL_NAME, {}), {"timers": []})
+        suffix = "." + "a" * 32
+        invalid_cursors = (None, 1, False, "", "0" + suffix, "01" + suffix, "1" + suffix + "\n",
+                           "1" + suffix.upper(), "9" * 20 + suffix, "１" + suffix, "1" + suffix[:-1])
+        for invalid in ({"session_id": "other"}, {"extra": None}, "[]", "null", '{"cursor":1,"cursor":"bad"}',
+                        *({"cursor": value} for value in invalid_cursors)):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(await _execute(tools, LIST_TIMERS_TOOL_NAME, invalid),
+                                 {"error": "invalid_arguments"})
+        for value in ("1" + suffix, "9" * 19 + suffix):
+            self.assertEqual(await _execute(tools, LIST_TIMERS_TOOL_NAME, {"cursor": value}),
+                             {"error": "stale_cursor"})
+        self.assertEqual(await _execute(tools, LIST_TIMERS_TOOL_NAME, {}, session="other"),
+                         {"error": "not_parent_session"})
+
+    async def test_list_interval_counts_remaining_time_and_excludes_inactive(self):
+        tools, _, _, batches = self.make_tools()
+        repeat = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30.5, "mode": "repeat",
+                                                            "max_fires": 2, "message": "synthetic note"})
+        first = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 30})
+        cancelled = await _execute(tools, SET_TIMER_TOOL_NAME, {"interval_seconds": 60})
+        await _execute(tools, CANCEL_TIMER_TOOL_NAME, {"timer_id": cancelled["timer_id"]})
+
+        # 先移动单调钟，不处理回调：已到期但仍活跃的条目照列，剩余时间不返回负数。
+        self.clock.now = 30.125
+        before = self.clock.handles.copy()
+        self.assertEqual(await _execute(tools, LIST_TIMERS_TOOL_NAME, {}), {"timers": [
+            {"timer_id": first["timer_id"], "type": "interval", "fire_count": 0, "remaining_seconds": 0.0},
+            {"timer_id": repeat["timer_id"], "type": "interval", "fire_count": 0, "remaining_seconds": 0.375},
+        ]})
+        self.assertEqual(self.clock.handles, before)
+        self.assertEqual(batches, [])
+
+        self.clock.advance(1)
+        self.clock.now += 0.25
+        self.assertEqual(await _execute(tools, LIST_TIMERS_TOOL_NAME, {}), {"timers": [
+            {"timer_id": repeat["timer_id"], "type": "interval", "fire_count": 1, "remaining_seconds": 30.25},
+        ]})
+        self.clock.advance(31)
+        self.assertEqual(await _execute(tools, LIST_TIMERS_TOOL_NAME, {}), {"timers": []})
 
     async def test_single_and_repeat_share_one_fired_envelope_with_terminal_state(self):
         tools, _, _, batches = self.make_tools()

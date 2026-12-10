@@ -7,12 +7,13 @@ from datetime import UTC, datetime
 import json
 import logging
 from sqlite3 import OperationalError
+from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfoNotFoundError
 
 from ..calendar_schedule import CalendarError, CalendarRule, CalendarZone, parse_schedule
 from ..protocol import AsyncToolResult, ChannelUser, Message, MessageDelivery, ToolSpec
-from ..storage._calendar_timers import CalendarTimerRow, CalendarTimerStore, instant_key
+from ..storage._calendar_timers import CalendarTimerRow, CalendarTimerScheduleRow, CalendarTimerStore, instant_key
 from ..storage.sqlite import is_sqlite_lock_error
 from .sqlite_access import SQLiteAccess
 from .tools import Tool, ToolContext
@@ -21,6 +22,7 @@ from .tools import Tool, ToolContext
 _LOG = logging.getLogger(__name__)
 SET_CALENDAR_TIMER_TOOL_NAME = "set_calendar_timer"
 _ID_PREFIX = "ct-"
+_LIST_TIMES_PREVIEW_LIMIT = 48
 _CLOCK_RECHECK_SECONDS = 30.0
 _SET_CALENDAR_TIMER = ToolSpec(
     SET_CALENDAR_TIMER_TOOL_NAME,
@@ -59,7 +61,7 @@ class _Plan:
     matches_rule: bool
 
     @classmethod
-    def load(cls, row: CalendarTimerRow) -> "_Plan":
+    def load(cls, row: CalendarTimerRow | CalendarTimerScheduleRow) -> "_Plan":
         if not isinstance(row.next_fire_at, str):
             raise CalendarError("invalid_next_fire_at")
         planned = datetime.fromisoformat(row.next_fire_at)
@@ -128,6 +130,41 @@ class CalendarTimers:
             return json.dumps({"status": "accepted", "timer_id": timer_id, "next_fire_at": next_at})
 
         return Tool(_SET_CALENDAR_TIMER, set_timer, reject_duplicate_keys=True)
+
+    async def list_active(self, session_id: str) -> list[tuple[datetime, dict[str, Any]]]:
+        entries = []
+        for row in await self._sqlite(self._store.active_for_session, session_id):
+            # 日历 ID 是 UUID 组成的短文本；异常超长的持久化 ID 不能阻断整页。
+            if (not isinstance(row.timer_id, str) or not 1 <= len(row.timer_id) <= 128
+                    or type(row.fire_count) is not int or row.fire_count < 0):
+                continue
+            try:
+                plan = _Plan.load(row)
+            except (ValueError, OverflowError, ZoneInfoNotFoundError):
+                # 查询只跳过不可解读的计划，留给调度器处理原记录。
+                continue
+            if not plan.matches_rule:
+                continue
+            rule = plan.rule
+            schedule: dict[str, Any] = {"frequency": rule.frequency}
+            if rule.at is not None:
+                schedule["at"] = rule.at.isoformat()
+            else:
+                times = [clock.isoformat(timespec="minutes") for clock in rule.times[:_LIST_TIMES_PREVIEW_LIMIT]]
+                if len(rule.times) > _LIST_TIMES_PREVIEW_LIMIT:
+                    schedule["times_preview"] = times
+                    schedule["times_total"] = len(rule.times)
+                else:
+                    schedule["times"] = times
+                if rule.frequency == "weekly":
+                    schedule["weekdays"] = rule.days
+                elif rule.frequency == "monthly":
+                    schedule["month_days"] = rule.days
+                if plan.zone.name != "local" or plan.zone.data is None:
+                    schedule["timezone"] = plan.zone.name
+            entries.append((plan.planned, {"timer_id": row.timer_id, "type": "calendar", "fire_count": row.fire_count,
+                                          "schedule": schedule, "next_fire_at": plan.scheduled_at}))
+        return entries
 
     async def cancel(self, session_id: str, timer_id: str) -> bool:
         if not timer_id.startswith(_ID_PREFIX):

@@ -21,6 +21,7 @@ from agent_companion.protocol import (DeliveryStatus, InputUsage, Message, Messa
 from agent_companion.runtime.context import _SUMMARIZE
 from agent_companion.runtime.instructions import MAX_ROLE_BYTES, load_roles
 from agent_companion.runtime.subtasks import DELEGATE_TOOL_NAME
+from agent_companion.runtime.timers import LIST_TIMERS_TOOL_NAME
 from agent_companion.storage.sqlite import History
 from test_message_support import tool_calls
 
@@ -206,7 +207,14 @@ class RoleFileTests(_RoleFiles, unittest.TestCase):
         (self.agents / "review.md").write_bytes((templates / "sub.example.md").read_bytes())
         roles = load_roles(self.workdir)
         self.assertIn(DELEGATE_TOOL_NAME, roles["main"].tools)
+        self.assertIn(LIST_TIMERS_TOOL_NAME, roles["main"].tools)
         self.assertTrue(roles["review"].description)
+
+    def test_list_timers_is_valid_as_a_roles_only_tool(self):
+        self.write_role("main", "synthetic role", tools=(LIST_TIMERS_TOOL_NAME,))
+        self.write_role("review", "synthetic role", tools=(LIST_TIMERS_TOOL_NAME,), description="synthetic child")
+        self.assertEqual({name: role.tools for name, role in load_roles(self.workdir).items()},
+                         {"main": (LIST_TIMERS_TOOL_NAME,), "review": (LIST_TIMERS_TOOL_NAME,)})
 
     def assert_config_error(self, diagnosis, *, name):
         with self.assertRaises(ConfigError) as caught:

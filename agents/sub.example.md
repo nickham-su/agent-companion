@@ -12,6 +12,7 @@ model_id = "chat"
 # - get_agent_status：查询直属子 Agent 的状态快照。
 # - set_timer：登记定时器，到期时唤醒会话。
 # - cancel_timer：取消当前会话的定时器。
+# - list_timers：只读列出当前子会话仍有效的间隔定时器，不能查询主会话。
 # - bash：执行 Bash 命令并等待结果。
 # - view_image：查看工作区相对路径指定的图片。
 # - send_text：向当前会话绑定的飞书私聊发送纯文本；按需加入 tools，默认不启用。

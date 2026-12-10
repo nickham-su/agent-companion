@@ -38,6 +38,18 @@ class CalendarTimerRow:
     fire_count: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class CalendarTimerScheduleRow:
+    """查询快照，不包含会话身份或提醒内容。"""
+
+    timer_id: str
+    rule: str = field(repr=False)
+    zone_name: str
+    zone_data: bytes | None = field(repr=False)
+    next_fire_at: str
+    fire_count: int
+
+
 class CalendarTimerStore:
     def __init__(self, connection: Callable[[], sqlite3.Connection]) -> None:
         self._connection = connection
@@ -57,6 +69,12 @@ class CalendarTimerStore:
                                             FROM calendar_timers WHERE status = 'active'
                                             ORDER BY next_fire_at, timer_id LIMIT 1""").fetchone()
         return CalendarTimerRow(**dict(row)) if row is not None else None
+
+    def active_for_session(self, session_id: str) -> list[CalendarTimerScheduleRow]:
+        rows = self._connection().execute("""SELECT timer_id, rule, zone_name, zone_data, next_fire_at, fire_count
+                                             FROM calendar_timers WHERE session_id = ? AND status = 'active'""",
+                                          (session_id,))
+        return [CalendarTimerScheduleRow(**dict(row)) for row in rows]
 
     def advance(self, row: CalendarTimerRow, *, next_fire_at: datetime | None, status: str, increment: bool) -> bool:
         db = self._connection()

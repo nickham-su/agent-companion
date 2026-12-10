@@ -3,10 +3,13 @@
 from asyncio import TimerHandle, get_running_loop
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from hashlib import blake2s
 import json
 import logging
 from math import isfinite
-from secrets import token_hex
+import re
+from secrets import compare_digest, token_bytes, token_hex
 from typing import Any
 
 from ..protocol import MessageDelivery, TimerFired, ToolSpec
@@ -16,10 +19,16 @@ from .tools import Tool, ToolContext
 _LOG = logging.getLogger(__name__)
 SET_TIMER_TOOL_NAME = "set_timer"
 CANCEL_TIMER_TOOL_NAME = "cancel_timer"
+LIST_TIMERS_TOOL_NAME = "list_timers"
 _INVALID_ARGUMENTS = '{"error":"invalid_arguments"}'
 _MIN_INTERVAL_SECONDS = 30
 _MAX_REPEAT_FIRES = 100
 _MAX_ACTIVE_TIMERS = 8
+_LIST_CURSOR_PATTERN = re.compile(r"([1-9][0-9]{0,18})\.[0-9a-f]{32}")
+_LIST_CURSOR_MAX_LENGTH = 52  # 19 位偏移量、分隔点、32 位摘要。
+_LIST_PAGE_BYTES = 7 * 1024  # 低于公共工具的 8 KiB 限额。
+# 给 JSON 外层及最长续页游标保留字节；末页不需要用完预留空间。
+_LIST_ITEMS_BYTES = _LIST_PAGE_BYTES - len('{"timers":[],"next_cursor":""}') - _LIST_CURSOR_MAX_LENGTH
 _SET_TIMER = ToolSpec(
     SET_TIMER_TOOL_NAME,
     "登记会话定时器，立即返回 timer_id，不等待到期。到期后模型会收到内部定时器事件，"
@@ -51,6 +60,64 @@ _CANCEL_TIMER = ToolSpec(
         "additionalProperties": False,
     },
 )
+_LIST_TIMERS = ToolSpec(
+    LIST_TIMERS_TOOL_NAME,
+    "只读列出本会话有效的间隔和日历定时器，按下次触发时间排序。首次传 {}；"
+    "有 next_cursor 时用 cursor 继续查询，直到响应不含 next_cursor。"
+    "若返回 stale_cursor，须丢弃旧结果并从 {} 重新开始。"
+    "fire_count 是已处理的触发次数，不表示消息已送达。",
+    {"type": "object", "properties": {"cursor": {"type": "string", "maxLength": _LIST_CURSOR_MAX_LENGTH,
+                                                  "description": "上一页返回的 next_cursor；首页省略。"}},
+     "additionalProperties": False},
+)
+
+ListCalendarTimers = Callable[[], Awaitable[list[tuple[datetime, dict[str, Any]]]]]
+
+
+def _timer_page(items: list[dict[str, Any]], session_id: str, key: bytes, cursor: re.Match[str] | None) -> str:
+    # 游标绑定会话、排序后的完整 ID 列表以及偏移量；任一变化都不能继续旧页。
+    order = json.dumps([session_id, [entry["timer_id"] for entry in items]], separators=(",", ":"))
+    digest = blake2s(order.encode("ascii"), key=key, digest_size=16)
+
+    def signed_offset(index: int) -> str:
+        offset = str(index)
+        signed = digest.copy()
+        signed.update(offset.encode("ascii"))
+        return f"{offset}.{signed.hexdigest()}"
+
+    start = 0
+    if cursor is not None:
+        start = int(cursor[1])
+        if start >= len(items) or not compare_digest(cursor[0], signed_offset(start)):
+            return '{"error":"stale_cursor"}'
+
+    def serialize(entry: dict[str, Any]) -> str:
+        return json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+
+    used = 0
+    parts: list[str] = []
+    for index in range(start, len(items)):
+        entry = items[index]
+        serialized = serialize(entry)
+        size = len(serialized.encode("utf-8"))
+        if size > _LIST_ITEMS_BYTES and "schedule" in entry:
+            # 极端时区名称等也不能挤掉整个计划；保留 ID，并明确只返回规则摘要。
+            summary = dict(entry)
+            schedule = summary.pop("schedule")
+            summary["schedule_preview"] = {"frequency": schedule["frequency"]}
+            serialized = serialize(summary)
+            size = len(serialized.encode("utf-8"))
+        if size > _LIST_ITEMS_BYTES:
+            raise ValueError("timer listing entry exceeds page budget")
+        consumed = size + bool(parts)  # 条目间的逗号。
+        if used + consumed > _LIST_ITEMS_BYTES:
+            break
+        parts.append(serialized)
+        used += consumed
+
+    end = start + len(parts)
+    tail = f',"next_cursor":"{signed_offset(end)}"' if end < len(items) else ""
+    return '{"timers":[' + ",".join(parts) + "]" + tail + "}"
 
 
 @dataclass(slots=True)
@@ -67,16 +134,20 @@ class Timers:
     """一条会话绑定下的工具和回调，仅由同一个事件循环驱动。"""
 
     def __init__(self, session_id: str, submit: Callable[[MessageDelivery], bool], *,
-                 cancel_calendar: Callable[[str], Awaitable[bool]] | None = None) -> None:
+                 cancel_calendar: Callable[[str], Awaitable[bool]] | None = None,
+                 list_calendar: ListCalendarTimers | None = None) -> None:
         self._session_id = session_id
         self._submit = submit
         self._cancel_calendar = cancel_calendar
+        self._list_calendar = list_calendar
         self._loop = get_running_loop()
         self._id_prefix = f"t-{token_hex(5)}"
+        self._list_cursor_key = token_bytes(16)
         self._next_id = 1
         self._active: dict[str, _Timer] = {}
         self._closed = False
-        self.tools = (Tool(_SET_TIMER, self._set), Tool(_CANCEL_TIMER, self._cancel))
+        self.tools = (Tool(_SET_TIMER, self._set), Tool(_CANCEL_TIMER, self._cancel),
+                      Tool(_LIST_TIMERS, self._list, reject_duplicate_keys=True))
 
     async def _set(self, args: dict[str, Any], context: ToolContext) -> str:
         if context.session_id != self._session_id:
@@ -150,6 +221,35 @@ class Timers:
         if timer.handle is not None:
             timer.handle.cancel()
         return '{"status":"cancelled"}'
+
+    async def _list(self, args: dict[str, Any], context: ToolContext) -> str:
+        if args.keys() - {"cursor"}:
+            return _INVALID_ARGUMENTS
+        cursor = None
+        if "cursor" in args:
+            raw = args["cursor"]
+            if (not isinstance(raw, str) or len(raw) > _LIST_CURSOR_MAX_LENGTH
+                    or (cursor := _LIST_CURSOR_PATTERN.fullmatch(raw)) is None):
+                return _INVALID_ARGUMENTS
+        if context.session_id != self._session_id:
+            return '{"error":"not_parent_session"}'
+        if self._closed:
+            return '{"error":"timers_closed"}'
+
+        calendar = await self._list_calendar() if self._list_calendar is not None else []
+        if self._closed:
+            return '{"error":"timers_closed"}'
+        # 一对时钟读数用于整表排序；已到期的条目保留原排序值。
+        wall_now = datetime.now(UTC)
+        loop_now = self._loop.time()
+        items = [((planned - wall_now).total_seconds(), entry) for planned, entry in calendar]
+        for timer_id, timer in self._active.items():
+            if timer.handle is not None:
+                remaining = timer.handle.when() - loop_now
+                items.append((remaining, {"timer_id": timer_id, "type": "interval", "fire_count": timer.fire_count,
+                                          "remaining_seconds": max(0.0, remaining)}))
+        items.sort(key=lambda item: (item[0], item[1]["timer_id"]))
+        return _timer_page([entry for _, entry in items], self._session_id, self._list_cursor_key, cursor)
 
     def close(self) -> None:
         self._closed = True

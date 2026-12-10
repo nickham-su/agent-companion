@@ -252,7 +252,7 @@ MiniMax 流式合成也可能以 HTTP 200 返回 JSON 业务错误而不是 SSE�
 正式启动时，只从进程启动工作目录的 `agents/` 加载顶层 UTF-8 `.md` 文件，不跟随符号链接，不读取旧 `AGENTS.md`。必须有通过校验的 `agents/main.md`，否则启动失败。仓库和部署包只提供 `main.example.md` 和 `sub.example.md`；`*.example.md` 不加载。本机实际角色文件由 Git 忽略。配置修改后重启生效。
 
 - `main.md` 是主角色。要添加子角色，将 `sub.example.md` 复制为 `review.md` 等实际文件；去掉 `.md` 的文件名就是角色 ID。
-- 每个文件开头用两行独占的 `+++` 包围 TOML 头部：`model_id` 必须指向已定义的 `[models.llm.<ID>]`，没有默认、继承或角色级字段覆盖；`tools` 必须是工具名数组，可填 `delegate_to_agent`、`get_agent_status`、`set_timer`、`set_calendar_timer`、`cancel_timer`、`bash`、`view_image`、`send_text`、`end_run`、`search_history`、`read_history`，或填 `[]` 不启用工具；`description` 是角色分工，子角色必填非空描述，主角色可省略。只有主角色也能启动。`tools` 是该角色工具权限的唯一来源：会话支持且配置的工具会提供给模型，未配置的不能执行，不按本轮输入来源另行授权。
+- 每个文件开头用两行独占的 `+++` 包围 TOML 头部：`model_id` 必须指向已定义的 `[models.llm.<ID>]`，没有默认、继承或角色级字段覆盖；`tools` 必须是工具名数组，可填 `delegate_to_agent`、`get_agent_status`、`set_timer`、`set_calendar_timer`、`cancel_timer`、`list_timers`、`bash`、`view_image`、`send_text`、`end_run`、`search_history`、`read_history`，或填 `[]` 不启用工具；`description` 是角色分工，子角色必填非空描述，主角色可省略。只有主角色也能启动。`tools` 是该角色工具权限的唯一来源：会话支持且配置的工具会提供给模型，未配置的不能执行，不按本轮输入来源另行授权。
 - 子角色可在头部配置 `singleton = true`，使每个直属父 Agent 只使用该角色的一个实例。该字段只接受 TOML 布尔值，省略时为 `false`；`main.md` 不得配置此字段。从多实例切换到单例时，请使用新数据库；程序不会迁移、合并或删除既有实例。
 - 结束分隔线后的 Markdown 正文原样作为该角色的系统提示词，包括空行与换行。角色文件限 32 KiB，格式或工具名无效会在启动时报告对应文件。**角色正文和用于选择子角色的描述会发给模型服务，不要放入密钥、凭据或隐私信息，只在可信工作目录启动。**
 
@@ -330,6 +330,18 @@ MiniMax 流式合成也可能以 HTTP 200 返回 JSON 业务错误而不是 SSE�
 数组内不允许重复，不传当前模式不适用的字段。每个选中的日期都使用整套 `times`；例如每周一、三、五 15:00 用 `frequency: "weekly"`、`weekdays: [1, 3, 5]`、`times: ["15:00"]`。整组一条 SQLite 记录和一个 `timer_id`，创建后返回带偏移的 `next_fire_at`。重复计划直到取消。默认时区以创建时解析的规则为准；无法识别本机时区会返回 `local_timezone_unavailable`，请明确提供 IANA 时区。本地单次时点因夏令时不存在或有歧义时拒绝，需用明确偏移重新指定；重复时点缺失则跳过，回拨时只使用较早的时点。
 
 停机错过的单次过期，重复计划跳到启动后的下一个时点，不补发。到期先推进 SQLite 状态，然后尝试交接 `timer_fired`，会在必要时启动原飞书会话；事件带 `timer_type: "calendar"`、`scheduled_at` 和 `fire_count`，不会直接发送渠道消息。提交状态后若进程崩溃或交接失败，这一次可能漏发，同一时点不会因重启重复触发；重复计划的后续时点仍保留。移除角色工具只限制后续调用，不取消已登记的计划。
+
+### 列出当前会话的定时器
+
+在角色 `tools` 中单独加入 `list_timers` 即可使用，无需授予创建或取消权限。首次传 `{}`，返回 `{"timers": [...]}`（没有有效计划时为 `{"timers": []}`）。正式飞书主会话可查询自己的两类计划，子 Agent 和未注入日历服务的入口只能查自己的间隔计划。结果按下次触发时点排序；只列仍活跃的计划，刚到期但尚未处理的计划可能仍在列表里。重启后不会列出旧的间隔计划，仍活跃的日历计划即使关闭创建权限也可以查询。
+
+若结果有 `next_cursor`，应把它传给下次调用的 `cursor`（如 `{"cursor": "上一页的 next_cursor"}`）并继续读取，直到返回不再包含 `next_cursor`。每页都是完整 JSON，无需其他工具权限。如果活跃计划的集合或排序发生变化，或者会话重新绑定，旧游标会返回 `stale_cursor`；丢弃先前页，从 `{}` 重新读取。`max_tool_rounds` 过低或计划很多时，Agent 可能无法在同一轮问答中读完所有分页；如果未读到最后一页，应明确说明结果不完整，不得把已读部分当作完整列表。
+
+每项包含 `timer_id`、`type` 和 `fire_count`。`interval` 类型额外返回 `remaining_seconds`，已到期时为 0；`calendar` 类型额外返回带偏移的 `next_fire_at` 和 `schedule`。单次规则的 `at` 用绝对时间表示，不另传时区字段；重复规则返回 `frequency`、`times`、适用的日期数组和可用的时区名（没有名称的本机时区快照省略该字段）。结果不含提醒正文。`fire_count` 是已处理的到期次数，不表示飞书成功送达次数；列表不提供历史或投递状态。
+
+超过 48 个当地时点的重复规则不返回完整 `times`，改为 `times_preview`（前 48 个时点）和 `times_total`（总数）。如果其他规则字段异常长，条目仍保留 ID、次数和下次触发时点，规则改为仅列频率的 `schedule_preview`。
+
+### 查询当前会话历史
 
 把 `"search_history"` 和 `"read_history"` 加入相应角色的 `tools` 即可启用，主、子角色默认均不开启。它们只访问调用者所在的会话，压缩已覆盖的原文仍可查找和读取。
 

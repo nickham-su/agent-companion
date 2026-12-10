@@ -22,7 +22,7 @@ from .history_tools import READ_HISTORY, SEARCH_HISTORY, make_history_tools
 from .send_text import SEND_TEXT_TOOL_NAME, TextSendBinding, make_send_text_tool
 from .speaker_tools import SPEAKER_TOOL_NAMES
 from .sqlite_access import SQLiteAccess
-from .timers import CANCEL_TIMER_TOOL_NAME, SET_TIMER_TOOL_NAME, Timers
+from .timers import CANCEL_TIMER_TOOL_NAME, LIST_TIMERS_TOOL_NAME, SET_TIMER_TOOL_NAME, ListCalendarTimers, Timers
 from .tools import Tool, ToolContext, Tools
 from .view_image import VIEW_IMAGE_TOOL
 
@@ -34,7 +34,7 @@ AGENT_TOOL_NAMES = frozenset({
     SEND_TEXT_TOOL_NAME, END_RUN_TOOL_NAME, GET_AGENT_STATUS_TOOL_NAME,
     SEARCH_HISTORY, READ_HISTORY,
     *SPEAKER_TOOL_NAMES,
-    DELEGATE_TOOL_NAME, SET_TIMER_TOOL_NAME, SET_CALENDAR_TIMER_TOOL_NAME, CANCEL_TIMER_TOOL_NAME,
+    DELEGATE_TOOL_NAME, SET_TIMER_TOOL_NAME, SET_CALENDAR_TIMER_TOOL_NAME, CANCEL_TIMER_TOOL_NAME, LIST_TIMERS_TOOL_NAME,
     BASH_TOOL_NAME, VIEW_IMAGE_TOOL.spec.name,
 })
 
@@ -86,7 +86,8 @@ class AgentTree:
                  schedulers: SessionSchedulers,
                  retry_sqlite_locks: bool, compactions: Compactions, workspace: Workspace | None = None,
                  text_binding: TextSendBinding | None = None, root_tools: tuple[Tool, ...] = (),
-                 cancel_root_calendar: Callable[[str], Awaitable[bool]] | None = None) -> None:
+                 cancel_root_calendar: Callable[[str], Awaitable[bool]] | None = None,
+                 list_root_calendar: ListCalendarTimers | None = None) -> None:
         self._root = root
         self._history = history
         self._models = dict(models)
@@ -100,6 +101,7 @@ class AgentTree:
         self._text_binding = text_binding
         self._root_tools = root_tools
         self._cancel_root_calendar = cancel_root_calendar
+        self._list_root_calendar = list_root_calendar
         self._send_text_tool = make_send_text_tool(text_binding)
         self._bash = Bash()  # 主、子 Agent 共用关停状态，不共用执行锁。
         self._sqlite = SQLiteAccess(retry_locks=retry_sqlite_locks, stopped=lambda: self._closed)
@@ -165,9 +167,10 @@ class AgentTree:
             available.update((tool.spec.name, tool) for tool in self._history_tools)
             if agent.parent_agent_id is None:
                 available.update((tool.spec.name, tool) for tool in self._root_tools)
-            if SET_TIMER_TOOL_NAME in role.tools or CANCEL_TIMER_TOOL_NAME in role.tools:
-                cancel_calendar = self._cancel_root_calendar if agent.parent_agent_id is None else None
-                timers = Timers(agent.session_id, scheduler.submit_internal, cancel_calendar=cancel_calendar)
+            if any(name in role.tools for name in (SET_TIMER_TOOL_NAME, CANCEL_TIMER_TOOL_NAME, LIST_TIMERS_TOOL_NAME)):
+                timers = Timers(agent.session_id, scheduler.submit_internal,
+                                cancel_calendar=self._cancel_root_calendar if agent.parent_agent_id is None else None,
+                                list_calendar=self._list_root_calendar if agent.parent_agent_id is None else None)
                 available.update((tool.spec.name, tool) for tool in timers.tools)
             tools = Tools(available[name] for name in role.tools if name in available)
             parent_id = agent.parent_agent_id

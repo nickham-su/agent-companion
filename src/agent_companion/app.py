@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, closing, nullcontext
+from functools import partial
 from hashlib import sha256
 import json
 from math import ceil
@@ -92,6 +93,7 @@ async def running_agent(
         if user is not None:
             workspace = Workspace.for_user(settings.workspace_root, user.key)
         cancel_root_calendar = None
+        list_root_calendar = None
         if (calendar_timers is not None and user is not None and parse_open_id(user.key) is not None
                 and private_session_id(user) == session_id):
             root_tools += (calendar_timers.tool(session_id, user),)
@@ -99,11 +101,13 @@ async def running_agent(
             async def cancel_bound_calendar(timer_id: str) -> bool:
                 return await calendar_timers.cancel(session_id, timer_id)
             cancel_root_calendar = cancel_bound_calendar
+            list_root_calendar = partial(calendar_timers.list_active, session_id)
 
         tree = AgentTree(agent, history, models, roles=roles,
                          schedulers=schedulers, text_binding=text_binding,
-                          retry_sqlite_locks=retry_sqlite_locks, compactions=compactions, workspace=workspace,
-                          root_tools=root_tools, cancel_root_calendar=cancel_root_calendar)
+                           retry_sqlite_locks=retry_sqlite_locks, compactions=compactions, workspace=workspace,
+                           root_tools=root_tools, cancel_root_calendar=cancel_root_calendar,
+                           list_root_calendar=list_root_calendar)
         yield tree.bind_root(channel, owner), tree
     finally:
         try:
