@@ -13,7 +13,6 @@ from agent_companion.__main__ import _serve
 from agent_companion.channels.feishu.messages import IncomingMessage, MessageNormalizer
 from agent_companion.config import ConfigError, MiniMaxConnection, load_settings
 from agent_companion.protocol import DeliveryStatus, Receipt
-from agent_companion.speech.asr import AudioFile
 from agent_companion.speech.audio import AudioFormat
 from agent_companion.speech.bailian_asr import BailianASR
 from agent_companion.speech.bailian_ws import ASR_MODEL, BailianConnection
@@ -101,30 +100,6 @@ class BailianConfigIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(settings.asr.connection, settings.tts.connection)
             self.assertEqual(settings.tts.connection.region, "ap-southeast-1")
 
-    async def test_decision_is_opt_in_and_only_selected_voice_profile_is_validated(self):
-        voice = _example(True, False)
-        selector = 'decision_model = "bailian_decision"\n'
-        malformed = voice.replace('model = "decision-model"', 'model = false')
-        async with _settings(malformed) as settings:
-            self.assertIsNone(settings.decision)
-        async with _settings(selector + voice) as settings:
-            self.assertEqual(settings.decision.model, "decision-model")
-            self.assertEqual(settings.decision.connection.workspace_id, settings.asr.connection.workspace_id)
-        async with _settings('decision_model = false\n' + malformed.replace('mode = "voice"', 'mode = "text"')) as settings:
-            self.assertIsNone(settings.decision)
-        for config, error in (
-            ('decision_model = "missing"\n' + voice, "decision_model 引用的模型配置不存在"),
-            ('decision_model = false\n' + voice, "必须显式设置 decision_model"),
-            (selector + malformed, "models.decision 的 model"),
-            (selector + voice.replace('model = "decision-model"', ''), "models.decision.model"),
-            (selector + voice.replace('provider = "bailian_beijing"  # 可与 ASR',
-                                      'provider = "minimax_cn"  # 可与 ASR'), "支持 decision"),
-        ):
-            with self.subTest(error=error):
-                with self.assertRaisesRegex(ConfigError, error):
-                    async with _settings(config):
-                        self.fail("invalid decision setting accepted")
-
 
 class BailianStartupIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_text_mode_only_uses_bailian_file_even_if_tts_is_selected(self):
@@ -142,127 +117,6 @@ class BailianStartupIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         side_effect=AssertionError("startup must not dial"))):
                 await _serve(settings, discovery=self._discovery(), roles=configured_roles())
             run.assert_awaited_once()
-
-    async def test_voice_rejects_decision_when_selected_asr_only_supports_files(self):
-        config = 'decision_model = "bailian_decision"\n' + _example(False, False)
-        async with _settings(config) as settings:
-            with patch("agent_companion.app.run_private_chats", new_callable=AsyncMock) as run:
-                with self.assertRaisesRegex(ConfigError, "decision_model 需要支持实时转写快照的 ASR"):
-                    await _serve(settings, discovery=self._discovery(), roles=configured_roles())
-            run.assert_not_awaited()
-
-    async def test_selected_decision_uses_distinct_provider_and_real_voice_assembly_offline(self):
-        config = 'decision_model = "bailian_decision"\n' + _example(True, False).replace(
-            'silence_seconds = 0.064', 'silence_seconds = 1').replace(
-                'provider = "bailian_beijing"  # 可与 ASR', 'provider = "bailian_other"  # 可与 ASR')
-        config += '''
-[providers.bailian_other]
-adapter = "bailian"
-api_key = "synthetic-decision"
-region = "ap-southeast-1"
-workspace_id = "decision-fixture"
-'''
-        requests, sockets, clients = [], [], []
-        real_client = httpx.AsyncClient
-        decision_entered = asyncio.Event()
-
-        async def respond(request):
-            self.assertEqual(request.url.path, "/compatible-mode/v1/systemone")
-            self.assertEqual(request.url.host, "decision-fixture.ap-southeast-1.maas.aliyuncs.com")
-            self.assertTrue(request.headers.get("Authorization") == "Bearer synthetic-decision")
-            requests.append(json.loads(request.content))
-            decision_entered.set()
-            return httpx.Response(200, json={"latency_ms": 52.9, "answers": {"classification": {
-                "type": "choice", "choice": "done", "confidence": 0.42,
-                "probabilities": {"done": 0.98, "continuing": 0.01, "uncertain": 0.01},
-            }}})
-
-        def client(**options):
-            self.assertFalse(options["follow_redirects"])
-            self.assertFalse(options["trust_env"])
-            result = real_client(transport=httpx.MockTransport(respond), **options)
-            clients.append(result)
-            return result
-
-        async def ws_reply(socket, raw):
-            if not isinstance(raw, bytes) and socket.finish.is_set():
-                socket.sentence(1, "合成最终文本")
-                socket.event("task-finished")
-
-        def open_ws(connection, _):
-            self.assertEqual(connection.region, "cn-beijing")
-            socket = _Socket(on_send=ws_reply)
-            sockets.append(socket)
-            return socket
-
-        device = _Device()
-        device.output_format = AudioFormat(44_100)
-
-        async def run_chats(_discovery, _db, file, *, incoming, **_):
-            self.assertEqual(await file.transcribe(AudioFile(_opus())), "合成最终文本")
-            self.assertFalse(sockets[0].messages[0]["payload"]["parameters"]["intermediate_result_enabled"])
-            voice, _ = await incoming._voice_factory()
-            events = []
-            async with voice.connected(device, lambda *event: events.append(event)):
-                reply = _reply("synthetic", "合成已播报部分。合成未播报部分。")
-                receipt = Receipt(reply.info.reply_id, DeliveryStatus.PARTIAL, "合成已播报部分。")
-                with patch.object(voice._output, "deliver", return_value=receipt):
-                    self.assertIs(await voice.deliver(reply), receipt)
-                reply_pending, release_receipt = asyncio.Event(), asyncio.Event()
-                pending_reply = _reply("pending", "合成下一句尚未确认。")
-
-                async def pending_delivery(_):
-                    reply_pending.set()
-                    await release_receipt.wait()
-                    return Receipt(pending_reply.info.reply_id, DeliveryStatus.PARTIAL, "合成迟到的播报回执")
-
-                patcher = patch.object(voice._output, "deliver", side_effect=pending_delivery)
-                with patcher:
-                    delivered = asyncio.create_task(voice.deliver(pending_reply))
-                    self.addAsyncCleanup(self._finish_delivery, delivered, release_receipt)
-                    await asyncio.wait_for(reply_pending.wait(), 1)
-                    device.frame(True)
-                    await _until(lambda: len(sockets) == 2 and sockets[-1].audio.is_set())
-                socket = sockets[-1]
-                self.assertTrue(socket.messages[0]["payload"]["parameters"]["intermediate_result_enabled"])
-                socket.event("result-generated", {"output": {"sentence": {
-                    "sentence_id": 1, "text": "合成中间文本", "sentence_end": False, "end_time": 32,
-                }}})
-                device.frame(False, 11)
-                await asyncio.wait_for(decision_entered.wait(), 1)
-                self.assertFalse(delivered.done())
-                release_receipt.set()
-                await asyncio.wait_for(delivered, 1)
-                await _until(lambda: voice._endpoint._worker is not None and voice._endpoint._worker.done())
-                self.assertFalse(socket.finish.is_set())
-                device.frame(False)
-                await asyncio.wait_for(socket.finish.wait(), 1)
-                await _until(lambda: len(events) == 2)
-            self.assertEqual(events, [(None, True), ("合成最终文本", False)])
-            self.assertEqual(socket.actions(), ["run-task", "finish-task"])
-
-        async with _settings(config) as settings:
-            async with asyncio.timeout(3):
-                with (self.assertLogs("agent_companion.speech.voice_endpoint", "DEBUG") as logs,
-                      patch("agent_companion.__main__.httpx.AsyncClient", side_effect=client),
-                      patch.object(BailianConnection, "_open", autospec=True, side_effect=open_ws),
-                      patch("agent_companion.channels.feishu.macos_calls.MacCallDesktop"),
-                      patch("agent_companion.channels.audio.macos.MacAudioDevice", return_value=device),
-                      patch("agent_companion.speech.vad.SileroVAD", return_value=_Vad()),
-                      patch("agent_companion.app.run_private_chats", side_effect=run_chats)):
-                    await _serve(settings, discovery=self._discovery(), roles=configured_roles())
-        timing, = [line for line in logs.output if "voice endpoint latency;" in line]
-        self.assertIn("server_ms=52.9", timing)
-        self.assertNotIn("合成", "\n".join(logs.output))
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["state"], {"previous_assistant": "合成已播报部分。", "user_transcript": "合成中间文本"})
-        self.assertTrue(all(client.is_closed for client in clients))
-
-    @staticmethod
-    async def _finish_delivery(task, release):
-        release.set()
-        async with asyncio.timeout(1):
-            await asyncio.gather(task, return_exceptions=True)
 
     async def test_actual_startup_routes_audio_file_pcm_stream_and_tts_with_isolated_auth(self):
         for asr, tts in ((True, True), (True, False), (False, True)):

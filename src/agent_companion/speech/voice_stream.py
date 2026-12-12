@@ -16,9 +16,6 @@ class StreamingTurn:
         self.id = uuid4()
         self.opened_at = opened_at
         self.endpoint_at: float | None = None
-        # 仅用于判停耗时诊断；等待最终转写时，收音侧可能已经开始下一轮。
-        self.first_snapshot_at: float | None = None
-        self.last_speech_at: float | None = None
         self.ended: asyncio.Future[None] = loop.create_future()
         self.aborted: asyncio.Future[None] = loop.create_future()
         self.started: asyncio.Future[float] = loop.create_future()
@@ -29,7 +26,7 @@ class StreamingTurn:
         self._buffered_bytes = 0
 
     def offer(self, pcm: bytes) -> bool:
-        if self.endpoint_at is not None or self._buffered_bytes + len(pcm) > _MAX_BUFFER_BYTES:
+        if self._buffered_bytes + len(pcm) > _MAX_BUFFER_BYTES:
             return False
         if pcm:
             self.recorded_bytes += len(pcm)

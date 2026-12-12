@@ -3,20 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, closing, nullcontext
 from functools import partial
 from hashlib import sha256
 import json
 from math import ceil
 from time import time
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from .channels.feishu.channel import private_session_id
 from .channels.feishu.cli import FeishuDiscovery, parse_open_id
 from .config import FeishuSettings, Settings
 from .feishu_private import run_private_chats
-from .models.decision import DecisionModel
 from .protocol import Channel, ChannelUser, Model, TextSender
 from .runtime.calendar_timers import CalendarTimers
 from .runtime.compaction import Compactions
@@ -27,7 +26,7 @@ from .runtime.sqlite_access import SQLiteAccess
 from .runtime.subtasks import AgentRole, AgentTree, ModelBinding
 from .runtime.tools import Tool
 from .session_scheduler import SessionSchedulers
-from .speech.asr import ASRAdapter, ASRCapabilities, FileASR, StreamingASR, StreamingHotwordASR, StreamingSnapshotASR
+from .speech.asr import ASRAdapter, ASRCapabilities, FileASR, StreamingASR, StreamingHotwordASR
 from .speech.speaker import CampPlus, SpeakerProfiles
 from .speech.tts import StreamingTTS
 from .speech.vad import VoiceSetupError
@@ -140,16 +139,12 @@ def private_feishu_identity(account: ChannelUser) -> str:
     return sha256(encoded).hexdigest()
 
 
-class _RunPrivateFeishu(Protocol):
-    def __call__(self, model: ModelSource, asr: ASRAdapter | ASRCapabilities, tts: StreamingTTS | None, *,
-                 decision: DecisionModel | None = None) -> Awaitable[None]: ...
-
-
 @asynccontextmanager
 async def prepare_private_feishu(
     settings: Settings, history: History | None = None, *, roles: Mapping[str, AgentRole],
     discovery: FeishuDiscovery | None = None,
-) -> AsyncIterator[tuple[History, _RunPrivateFeishu]]:
+) -> AsyncIterator[tuple[History, Callable[[ModelSource, ASRAdapter | ASRCapabilities, StreamingTTS | None],
+                                           Awaitable[None]]]]:
     """查一次 CLI 登录账号后绑定数据库；仅负责关闭本函数打开的库。"""
     feishu = feishu_settings(settings)
     if discovery is None:
@@ -162,15 +157,11 @@ async def prepare_private_feishu(
           if history is None else nullcontext(history)) as db:
         started_ms = db.bind_feishu_private(identity, started_ms=candidate_ms)
 
-        async def run(model: ModelSource, asr: ASRAdapter | ASRCapabilities, tts: StreamingTTS | None, *,
-                      decision: DecisionModel | None = None) -> None:
+        async def run(model: ModelSource, asr: ASRAdapter | ASRCapabilities, tts: StreamingTTS | None) -> None:
             capabilities = asr if isinstance(asr, ASRCapabilities) else asr.capabilities()
             file_asr = capabilities.file
             if file_asr is None:
                 raise VoiceSetupError("feishu_file_asr_required")
-            if (feishu.mode == "voice" and decision is not None
-                    and (capabilities.streaming is None or capabilities.streaming_snapshots is None)):
-                raise VoiceSetupError("decision_model_requires_streaming_asr_snapshots")
             sqlite = SQLiteAccess(retry_locks=True, stopped=lambda: False)
             await sqlite.write_input(lambda: db.interrupt_agent_work(reason="restart"))
             incoming = None
@@ -189,12 +180,9 @@ async def prepare_private_feishu(
 
                 async def prepare_voice() -> tuple[VoiceChannel, AudioDevice]:
                     # VAD 的音频状态只属于本通，即使上一通的推理线程仍在退出。
-                    decision_options = ({"decision": decision, "streaming_snapshots": capabilities.streaming_snapshots}
-                                        if decision is not None else {})
                     return await asyncio.to_thread(_make_voice, settings, file_asr, tts,
                                                     streaming=capabilities.streaming,
-                                                    streaming_hotwords=capabilities.streaming_hotwords,
-                                                    **decision_options)
+                                                    streaming_hotwords=capabilities.streaming_hotwords)
 
                 incoming = IncomingCalls(desktop, discovery, prepare_voice, account=account,
                                          idle_timeout=settings.voice.idle_timeout, copy_text=feishu.voice_text_copy)
@@ -242,9 +230,7 @@ def _check_voice_settings(settings: Settings) -> None:
 
 def _make_voice(settings: Settings, asr: FileASR, tts: StreamingTTS, *,
                 streaming: StreamingASR | None = None,
-                streaming_hotwords: StreamingHotwordASR | None = None,
-                streaming_snapshots: StreamingSnapshotASR | None = None,
-                decision: DecisionModel | None = None) -> tuple[VoiceChannel, AudioDevice]:
+                streaming_hotwords: StreamingHotwordASR | None = None) -> tuple[VoiceChannel, AudioDevice]:
     from .channels.audio.macos import MacAudioDevice
     from .speech.vad import SileroVAD
     from .speech.voice import VoiceChannel
@@ -256,5 +242,4 @@ def _make_voice(settings: Settings, asr: FileASR, tts: StreamingTTS, *,
     vad = SileroVAD(voice.vad_model)
     return VoiceChannel(asr, tts, vad, voice, asr_timeout=settings.asr_timeout,
                          max_audio_seconds=settings.asr.max_audio_seconds, streaming=streaming,
-                         streaming_hotwords=streaming_hotwords, streaming_snapshots=streaming_snapshots,
-                         decision=decision), audio
+                         streaming_hotwords=streaming_hotwords), audio

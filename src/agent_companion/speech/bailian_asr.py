@@ -13,86 +13,9 @@ import wave
 from websockets.exceptions import InvalidStatus, WebSocketException
 
 from ..config import require_asr_audio_seconds, require_seconds
-from .asr import (MAX_AUDIO_BYTES, ASRCapabilities, AsrError, AsrPhase, AudioFile,
-                  TranscriptCallback, TranscriptSnapshot)
+from .asr import MAX_AUDIO_BYTES, ASRCapabilities, AsrError, AsrPhase, AudioFile
 from .bailian_ws import ASR_MODEL, MAX_EVENTS, BailianConnection, InvalidEvent, SpeechTask, TaskFailed
 from .hotwords import HotwordSnapshot
-
-
-def _span_ms(part: dict[str, Any], sent_ms: int) -> tuple[int | None, int | None] | None:
-    begin, end = part.get("begin_time"), part.get("end_time")
-    for value in (begin, end):
-        if value is not None and (type(value) is not int or not 0 <= value <= sent_ms):
-            return None
-    end = end or None  # 中间事件的 0 和 null 都不能作为末点。
-    if begin is not None and end is not None and begin > end:
-        return None
-    return begin, end
-
-
-def _text_times_ms(sentence: dict[str, Any], sent_bytes: int) -> tuple[int | None, int | None] | None:
-    # 时间字段只影响快照证据；异常不应改变最终文本协议。
-    # None 表示明确错误，(None, None) 表示未提供可用时间。
-    sent_ms = sent_bytes // (_SAMPLE_RATE * 2 // 1000)
-    span = _span_ms(sentence, sent_ms)
-    if span is None:
-        return None
-    begin, end = span
-    words = sentence.get("words")
-    if words is None or words == []:
-        return begin, end
-    if not isinstance(words, list) or not isinstance(words[-1], dict):
-        return None
-    # 只有末词能补足证据，不能用更早词的末点代表整段文字的末点。
-    tail = _span_ms(words[-1], sent_ms)
-    if tail is None:
-        return None
-    tail_begin, tail_end = tail
-    if tail_begin == 0 and tail_end is None:
-        tail_begin = None
-    for value in (tail_begin, tail_end):
-        if value is not None and ((begin is not None and value < begin) or (end is not None and value > end)):
-            return None
-    # 末词已确认未超出句尾；两种末点都有时取较早的末词末点。
-    return tail_begin if tail_begin is not None else begin, tail_end if tail_end is not None else end
-
-
-class _Snapshots:
-    def __init__(self, emit: TranscriptCallback) -> None:
-        self._emit = emit
-        self._parts: dict[int, TranscriptSnapshot] = {}
-        self._size = 0
-        self._disabled = False
-        self._last = TranscriptSnapshot("")
-
-    def update(self, index: int, text: str, times: tuple[int | None, int | None] | None) -> None:
-        if self._disabled:
-            return
-        begin_ms, end_ms = times if times is not None else (None, None)
-        part = TranscriptSnapshot(text, end_ms, begin_ms) if text else TranscriptSnapshot("")
-        old = self._parts.get(index)
-        if part == old:
-            return
-        self._size += len(text) + 1 if old is None else len(text) - len(old.text)
-        snapshot = TranscriptSnapshot("")
-        if self._size > _MAX_TRANSCRIPT_CHARS:
-            # 只弃用快照；最终转写仍按单独的字符限额和协议完成。
-            self._parts.clear()
-            self._disabled = True
-        else:
-            self._parts[index] = part
-            parts = []
-            index = 1
-            while (part := self._parts.get(index)) is not None:
-                if part.text:
-                    parts.append(part)
-                index += 1
-            if parts:
-                tail = parts[-1]
-                snapshot = TranscriptSnapshot("\n".join(part.text for part in parts), tail.end_ms, tail.begin_ms)
-        if snapshot != self._last:
-            self._last = snapshot
-            self._emit(snapshot)
 
 
 _LOG = logging.getLogger(__name__)
@@ -270,7 +193,6 @@ class _Upload:
     caller: asyncio.Task
     initial_cancellations: int
     finish_by: float | None = None
-    sent_bytes: int = 0
     stopped: bool = False
     sender: asyncio.Task[None] | None = None
     detached: bool = False  # 调用已退出，槽位仅为正在退出的发送者保留。
@@ -343,8 +265,7 @@ class BailianASR:
         # 构造器已限定为支持即时热词的 ASR_MODEL。新加坡的子业务空间不支持热词，
         # 现有配置不能区分主/子业务空间，因此只在北京启用，避免破坏原识别。
         hotwords = self._transcribe_stream_with_hotwords if self._connection.region == "cn-beijing" else None
-        return ASRCapabilities(file=self, streaming=self, streaming_hotwords=hotwords,
-                               streaming_snapshots=self._transcribe_stream_with_snapshots)
+        return ASRCapabilities(file=self, streaming=self, streaming_hotwords=hotwords)
 
     async def transcribe(self, file: AudioFile) -> str:
         clock = asyncio.get_running_loop().time
@@ -385,14 +306,7 @@ class BailianASR:
     async def transcribe_stream(self, frames: AsyncIterator[bytes]) -> str:
         return await self._transcribe_stream(frames)
 
-    async def _transcribe_stream_with_snapshots(self, frames: AsyncIterator[bytes], emit: TranscriptCallback,
-                                                hotwords: HotwordSnapshot | None) -> str:
-        if hotwords is not None and self._connection.region == "cn-beijing":
-            return await self._transcribe_stream_with_hotwords(frames, hotwords, emit=emit)
-        return await self._transcribe_stream(frames, emit=emit)
-
-    async def _transcribe_stream_with_hotwords(self, frames: AsyncIterator[bytes], snapshot: HotwordSnapshot, *,
-                                              emit: TranscriptCallback | None = None) -> str:
+    async def _transcribe_stream_with_hotwords(self, frames: AsyncIterator[bytes], snapshot: HotwordSnapshot) -> str:
         vocabulary: dict[str, int] = {}
         for lang, terms in (("zh", snapshot.chinese), ("en", snapshot.english)):
             kept: list[str] = []
@@ -410,11 +324,12 @@ class BailianASR:
                 kept.append(term)
             if _LOG.isEnabledFor(logging.DEBUG):
                 _log_hotwords(lang, kept, dropped)
-        return await self._transcribe_stream(frames, vocabulary=vocabulary or None, emit=emit)
+        if not vocabulary:
+            return await self.transcribe_stream(frames)
+        return await self._transcribe_stream(frames, vocabulary=vocabulary)
 
     async def _transcribe_stream(self, frames: AsyncIterator[bytes], *,
-                                 vocabulary: dict[str, int] | None = None,
-                                 emit: TranscriptCallback | None = None) -> str:
+                                 vocabulary: dict[str, int] | None = None) -> str:
         previous = self._live_upload
         # 已退出的旧发送者不再占槽，即使它的完成回调还排在事件循环中。
         if previous is not None and not (
@@ -423,8 +338,7 @@ class BailianASR:
             raise AsrError("asr_busy")
         upload = self._live_upload = _Upload.new()
         try:
-            return self._required_text(await self._transcribe(frames, "pcm", upload, vocabulary=vocabulary,
-                                                              emit=emit))
+            return self._required_text(await self._transcribe(frames, "pcm", upload, vocabulary=vocabulary))
         finally:
             if upload.sender is not None and not upload.sender.done():
                 # 连接已经释放；输入若吞掉取消，仍占用唯一的实时槽，不能累积孤儿。
@@ -439,25 +353,24 @@ class BailianASR:
             self._live_upload = None
 
     async def _transcribe(self, frames: AsyncIterator[bytes], audio_format: str, upload: _Upload, *,
-                          vocabulary: dict[str, int] | None = None,
-                          emit: TranscriptCallback | None = None) -> str:
+                          vocabulary: dict[str, int] | None = None) -> str:
         with _asr_errors("connect"):
             async with self._connection._open(self._timeout) as socket:
                 task = SpeechTask(socket)
                 with _asr_errors("start"):
                     parameters: dict[str, Any] = {
                         "format": audio_format, "sample_rate": _SAMPLE_RATE,
-                        "intermediate_result_enabled": emit is not None,
+                        "intermediate_result_enabled": False,
                     }
                     if vocabulary:
                         parameters["vocabulary"] = vocabulary
                     await task.start("asr", "recognition", self._model, parameters, self._timeout)
-                return await self._exchange(task, frames, audio_format, upload, emit)
+                return await self._exchange(task, frames, audio_format, upload)
 
     async def _exchange(self, task: SpeechTask, frames: AsyncIterator[bytes], audio_format: str,
-                        upload: _Upload, emit: TranscriptCallback | None) -> str:
+                        upload: _Upload) -> str:
         sender = upload.sender = asyncio.create_task(self._send_audio(task, frames, audio_format, upload))
-        receiver = asyncio.create_task(self._receive_text(task, upload, emit))
+        receiver = asyncio.create_task(self._receive_text(task, upload))
         for worker in (sender, receiver):
             worker.add_done_callback(_reap)
         try:
@@ -501,7 +414,6 @@ class BailianASR:
                 with _asr_errors("send"):
                     async with asyncio.timeout(self._timeout):
                         await task.socket.send(chunk[offset:offset + _PACKET_BYTES])
-                upload.sent_bytes += min(len(chunk) - offset, _PACKET_BYTES)
                 await asyncio.sleep(0)  # send 可能同步完成，让接收协程有机会处理服务端失败。
         if not upload.can_send():
             return
@@ -522,19 +434,17 @@ class BailianASR:
             if clock() >= upload.finish_by:
                 raise TimeoutError
 
-    async def _receive_text(self, task: SpeechTask, upload: _Upload, emit: TranscriptCallback | None) -> str:
+    async def _receive_text(self, task: SpeechTask, upload: _Upload) -> str:
         try:
             with _asr_errors("receive"):
-                return await self._collect_text(task, upload, emit)
+                return await self._collect_text(task, upload)
         finally:
             # 在读取协程结束前关闭发送闸门，不依赖协调协程先得到调度。
             upload.stopped = True
 
-    async def _collect_text(self, task: SpeechTask, upload: _Upload, emit: TranscriptCallback | None) -> str:
+    async def _collect_text(self, task: SpeechTask, upload: _Upload) -> str:
         sentences: dict[int, str] = {}
-        # False 表示中间文字明确撤回，但仍须收到该句结句。
-        unfinished: dict[int, bool] = {}
-        snapshots = _Snapshots(emit) if emit is not None else None
+        unfinished: set[int] = set()
         text_chars = 0
         clock = asyncio.get_running_loop().time
         for _ in range(MAX_EVENTS):
@@ -568,29 +478,20 @@ class BailianASR:
                 if text:
                     previous = sentences.get(index)
                     if previous is None:
-                        unfinished[index] = True
+                        unfinished.add(index)
                     elif not previous:
                         raise InvalidEvent  # 已空结句的序号不能再出现实质内容。
-                if snapshots is not None and index not in sentences and (text or not sentence.get("sentence_begin")):
-                    if not text and index in unfinished:
-                        unfinished[index] = False
-                    snapshots.update(index, text, _text_times_ms(sentence, upload.sent_bytes))
                 continue
-            if unfinished.pop(index, False) and not text:
-                raise InvalidEvent  # 空结句不能掩盖尚未撤回的实质中间文字。
+            if index in unfinished:
+                if not text:
+                    raise InvalidEvent  # 空最终结果不能掩盖已见的实质中间结果。
+                unfinished.remove(index)
             if index in sentences:
                 if sentences[index] != text:
                     raise InvalidEvent
-                if snapshots is not None:
-                    times = _text_times_ms(sentence, upload.sent_bytes)
-                    # 缺时间不更新证据；明确错误（None）撤销同文本的旧证据。
-                    if times != (None, None):
-                        snapshots.update(index, text, times)
                 continue
             text_chars += len(text) + 1
             if text_chars > _MAX_TRANSCRIPT_CHARS:
                 raise AsrError("asr_response_limit", phase="receive")
             sentences[index] = text
-            if snapshots is not None:
-                snapshots.update(index, text, _text_times_ms(sentence, upload.sent_bytes))
         raise AsrError("asr_response_limit", phase="receive")

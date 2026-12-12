@@ -199,16 +199,6 @@ async def _serve(settings: Settings, *, discovery: FeishuDiscovery | None = None
                 asr_client = await client(speech.api_key)
                 asr = MiniMaxASR(asr_client, region=speech.region, model=asr_settings.model,
                                  timeout=settings.asr_timeout, max_audio_seconds=asr_settings.max_audio_seconds)
-            decision = capabilities = None
-            if feishu.mode == "voice" and settings.decision is not None:
-                from .models.bailian_decision import BailianDecisionModel
-
-                capabilities = asr.capabilities()
-                if capabilities.streaming is None or capabilities.streaming_snapshots is None:
-                    raise ConfigError("decision_model 需要支持实时转写快照的 ASR；请切换 asr_model 或移除 decision_model")
-                connection = settings.decision.connection
-                decision = BailianDecisionModel(await client(connection.api_key), model=settings.decision.model,
-                                                workspace_id=connection.workspace_id, region=connection.region)
             tts = None
             if tts_settings is not None:
                 speech_out = tts_settings.connection
@@ -255,11 +245,7 @@ async def _serve(settings: Settings, *, discovery: FeishuDiscovery | None = None
                 stack.push_async_callback(model.aclose)
                 origin = _model_origin(salt, key, provider.adapter, endpoint, profile.model, effort)
                 bindings[model_id] = ModelBinding(model, profile.runtime, thinking, origin)
-            by_role = {role_id: bindings[model_id] for role_id, model_id in model_ids.items()}
-            if decision is None:
-                await run_private(by_role, asr, tts)
-            else:
-                await run_private(by_role, capabilities, tts, decision=decision)
+            await run_private({role_id: bindings[model_id] for role_id, model_id in model_ids.items()}, asr, tts)
 
 
 def main() -> int:
