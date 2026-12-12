@@ -9,6 +9,7 @@ log_level = "WARNING"
 # 真实 Key 只填写在本机私有配置中；Agent 的语言模型由各自的 model_id 选择。
 asr_model = "minimax_asr"  # 引用 models.asr 下的 ID；也可选 "bailian_asr"。语音条和实时通话共用
 tts_model = "minimax_tts"  # 引用 models.tts 下的 ID；也可选 "bailian_tts"。仅 voice 使用
+# decision_model = "bailian_decision"  # 可选；仅 voice 生效，启用时须选择支持实时转写快照的 ASR
 
 # 每种能力共用自己的时限，切换模型不变。单位为秒。
 [timeouts]
@@ -94,6 +95,10 @@ voice_id = "male-qn-qingse"
 provider = "bailian_beijing"
 model = "qwen-audio-3.1-tts-flash"
 voice_id = "longanhuan_v3.1"  # 示例配对；也可将两项同时改为 cosyvoice-v3-flash / longanyang
+
+[models.decision.bailian_decision]
+provider = "bailian_beijing"  # 可与 ASR 共用，也可独立选择百炼 Provider
+model = "decision-model"
 
 # 默认文字模式自动发现真人私聊，每人独立会话；服务账号由启动时的 CLI 登录身份决定。
 # 飞书 CLI 需用户身份、search:message 及批量取正文/下载/发消息权限。

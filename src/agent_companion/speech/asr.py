@@ -117,10 +117,27 @@ StreamingHotwordASR = Callable[[AsyncIterator[bytes], HotwordSnapshot], Awaitabl
 
 
 @dataclass(frozen=True, slots=True)
+class TranscriptSnapshot:
+    text: str = field(repr=False)
+    # 文本末尾在本话轮输入 PCM 中的时间；None 表示无法确认，不能用到达时间补齐。
+    end_ms: int | None = None
+    # 最新一句或末词的可信起点，仅用于判断新增文字属于哪一段人声。
+    begin_ms: int | None = None
+
+
+TranscriptCallback = Callable[[TranscriptSnapshot], None]
+# 同一流按需回调最新快照，仍只在正常 EOF 后返回最终文本。未提供热词时传 None。
+StreamingSnapshotASR = Callable[
+    [AsyncIterator[bytes], TranscriptCallback, HotwordSnapshot | None], Awaitable[str]
+]
+
+
+@dataclass(frozen=True, slots=True)
 class ASRCapabilities:
     file: FileASR | None = None
     streaming: StreamingASR | None = None
     streaming_hotwords: StreamingHotwordASR | None = None  # 与 streaming 配套
+    streaming_snapshots: StreamingSnapshotASR | None = None  # 与 streaming 配套
 
 
 class ASRAdapter(Protocol):

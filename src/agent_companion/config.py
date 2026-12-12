@@ -229,6 +229,16 @@ class ASRSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class DecisionSettings:
+    connection: BailianConnection
+    model: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", self.model):
+            raise ConfigError("models.decision 的 model 格式无效")
+
+
+@dataclass(frozen=True, slots=True)
 class TTSSettings:
     connection: SpeechConnection
     model: str = "speech-2.8-turbo"
@@ -321,6 +331,7 @@ class Settings:
     tts_timeout: float = DEFAULT_TTS_TIMEOUT
     log_level: str = _DEFAULT_LOG_LEVEL
     workspace_root: Path = Path(_DEFAULT_WORKSPACE_ROOT)
+    decision: DecisionSettings | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.log_level, str) or self.log_level not in _LOG_LEVELS:
@@ -351,7 +362,7 @@ def _section(data: Any, cls: type, name: str, *, exclude: tuple[str, ...] = ()) 
 
 
 def _selected_speech_profile(data: dict[str, Any], models: dict[str, Any], providers: dict[str, Any],
-                             ability: str, cls: type[ASRSettings] | type[TTSSettings],
+                             ability: str, cls: type, *, adapters: tuple[str, ...] = _CHAT_ADAPTERS,
                              ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     selector = f"{ability}_model"
     section = f"models.{ability}"
@@ -374,8 +385,8 @@ def _selected_speech_profile(data: dict[str, Any], models: dict[str, Any], provi
     provider = _table(providers[provider_id], {"adapter", "api_key", "base_url", "region", "workspace_id"}, selector)
     if "workspace_id" in provider and provider.get("adapter") != "bailian":
         raise ConfigError("workspace_id 仅适用于百炼 Provider")
-    if provider.get("adapter") not in _CHAT_ADAPTERS:
-        raise ConfigError(f"{selector} 需要显式设置支持 {ability} 的 adapter（{' 或 '.join(_CHAT_ADAPTERS)}）")
+    if provider.get("adapter") not in adapters:
+        raise ConfigError(f"{selector} 需要显式设置支持 {ability} 的 adapter（{' 或 '.join(adapters)}）")
     options = _section({key: value for key, value in profile.items() if key != "provider"},
                        cls, section, exclude=("connection",))
     return provider_id, provider, options
@@ -520,7 +531,7 @@ def _load_voice(data: Any, path: Path) -> VoiceSettings:
 
 def _parse_settings(data: dict[str, Any], path: Path, *, for_run: bool) -> Settings:
     _table(data, {"database", "log_level", "runtime", "feishu", "voice", "providers", "models", "timeouts",
-                  "asr_model", "tts_model", "workspace_root"}, "顶层")
+                  "asr_model", "tts_model", "decision_model", "workspace_root"}, "顶层")
     _table(data.get("runtime", {}), set(), "runtime")
     database = data.get("database", "db.sqlite3")
     if not isinstance(database, str) or not database.strip() or "\x00" in database:
@@ -542,15 +553,22 @@ def _parse_settings(data: dict[str, Any], path: Path, *, for_run: bool) -> Setti
     # 离线调用仍可用来校验、读取语音配置；正式 text 不读取该段字段。
     voice = _load_voice(data.get("voice", {}), path) if not for_run or use_voice else VoiceSettings()
     asr = tts = None
+    decision = None
     if for_run:
         if feishu is None:
             raise ConfigError("正式启动需要 [feishu] 配置，请参考 config.example.toml")
         providers = data.get("providers", {})
         if not isinstance(providers, dict):
             raise ConfigError("providers 必须是命名 Provider 配置表")
-        model_groups = _table(data.get("models", {}), {"llm", "asr", "tts"}, "models")
+        model_groups = _table(data.get("models", {}), {"llm", "asr", "tts", "decision"}, "models")
         models, llm_providers = _load_llm_profiles(model_groups.get("llm", {}), providers, runtime)
         asr, tts = _load_speech(data, model_groups, providers, llm_providers, voice=use_voice)
+        if use_voice and "decision_model" in data:
+            provider_id, provider, options = _selected_speech_profile(
+                data, model_groups, providers, "decision", DecisionSettings, adapters=("bailian",))
+            connection = _speech_connection(provider, "decision_model", llm_providers.get(provider_id))
+            assert isinstance(connection, BailianConnection)
+            decision = DecisionSettings(connection, **options)
     return Settings(
         database=Path(database),
         runtime=runtime,
@@ -559,6 +577,7 @@ def _parse_settings(data: dict[str, Any], path: Path, *, for_run: bool) -> Setti
         feishu=feishu,
         asr=asr,
         tts=tts,
+        decision=decision,
         voice=voice,
         asr_timeout=timeouts.get("asr", DEFAULT_ASR_TIMEOUT),
         tts_timeout=timeouts.get("tts", DEFAULT_TTS_TIMEOUT) if for_run and use_voice else DEFAULT_TTS_TIMEOUT,

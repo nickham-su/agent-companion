@@ -26,7 +26,7 @@ class StreamingTurn:
         self._buffered_bytes = 0
 
     def offer(self, pcm: bytes) -> bool:
-        if self._buffered_bytes + len(pcm) > _MAX_BUFFER_BYTES:
+        if self.endpoint_at is not None or self._buffered_bytes + len(pcm) > _MAX_BUFFER_BYTES:
             return False
         if pcm:
             self.recorded_bytes += len(pcm)

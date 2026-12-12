@@ -12,14 +12,17 @@ from time import monotonic
 import wave
 
 from ..config import VoiceSettings, require_asr_audio_seconds
+from ..models.decision import DecisionModel
 from ..protocol import DeliveryStatus, Receipt, ReplyStream
-from .asr import MAX_AUDIO_BYTES, AsrError, AudioFile, FileASR, StreamingASR, StreamingHotwordASR
+from .asr import (MAX_AUDIO_BYTES, AsrError, AudioFile, FileASR, StreamingASR, StreamingHotwordASR,
+                  StreamingSnapshotASR, TranscriptSnapshot)
 from .audio import AudioDevice, AudioFormat
 from .hotwords import HotwordSnapshot
 from .playback import VoiceOutput
 from .speaker import CallSpeaker, EnrollmentTurn, OpeningAudio, OpeningGate
 from .tts import StreamingTTS
 from .vad import INPUT_BYTES, INPUT_RATE, SAMPLE_BYTES, VoiceDetector, VoiceSetupError, silence_frames
+from .voice_endpoint import VoiceEndpoint
 from .voice_hotwords import CallHotwords
 from .voice_segments import SegmentJob, SegmentedTurn
 from .voice_stream import StreamingTurn
@@ -113,6 +116,25 @@ class _CaptureQueue:
         with self._lock:
             return [self._frames.popleft() for _ in range(min(_VAD_BATCH, len(self._frames)))]
 
+    def caught_up_at(self, sequence: int) -> float | None:
+        with self._lock:
+            # 连回调未能入队的帧也要算在内，不能只检查队列是否为空。
+            sampled_at = self._last_sample_at
+            return sampled_at if not self._frames and self._sequence == sequence else None
+
+    def try_commit_endpoint(self, sequence: int, turn: StreamingTurn, *, cutoff: float) -> bool:
+        with self._lock:
+            if self._enabled_at is None or self._frames or self._sequence != sequence:
+                return False
+            # 先立起录音边界，等最后一次读帧序才提交。回调在锁外递增帧序，
+            # 即使抢锁失败，也会让提交前到达的帧撤销这个尚未发布的边界。
+            # 提交后的帧归下一轮；端点只由本事件循环访问，EOF 通知留在锁外。
+            turn.endpoint_at = monotonic()
+            if self._sequence == sequence and monotonic() < cutoff:
+                return True
+            turn.endpoint_at = None
+            return False
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -135,7 +157,11 @@ class VoiceChannel:
 
     def __init__(self, asr: FileASR, tts: StreamingTTS, vad: VoiceDetector, settings: VoiceSettings, *,
                  asr_timeout: float, max_audio_seconds: float, streaming: StreamingASR | None = None,
-                 streaming_hotwords: StreamingHotwordASR | None = None) -> None:
+                 streaming_hotwords: StreamingHotwordASR | None = None,
+                 streaming_snapshots: StreamingSnapshotASR | None = None,
+                 decision: DecisionModel | None = None) -> None:
+        if decision is not None and (streaming is None or streaming_snapshots is None):
+            raise VoiceSetupError("decision_model_requires_streaming_asr_snapshots")
         require_asr_audio_seconds(max_audio_seconds)
         file_samples = (MAX_AUDIO_BYTES - _WAV_HEADER_BYTES) // SAMPLE_BYTES
         if max_audio_seconds >= file_samples / INPUT_RATE:
@@ -181,6 +207,10 @@ class VoiceChannel:
         self._speaker_match_frames = silence_frames(settings.speaker_match_min_speech_seconds, strict=True)
         pause = settings.segment_pause_seconds
         self._end_frames = silence_frames(settings.silence_seconds, strict=pause is not None)
+        self._streaming_snapshots = streaming_snapshots if decision is not None else None
+        self._endpoint = (VoiceEndpoint(decision, default_frames=self._end_frames,
+                                       silence_seconds=settings.silence_seconds) if decision is not None else None)
+        self._previous_confirmed = ""
         self._segment_frames = (silence_frames(pause, strict=True)
                                 if pause is not None and streaming is None else None)
         self._last_sequence = 0
@@ -199,6 +229,8 @@ class VoiceChannel:
             reply.abandon()
             return Receipt(reply.info.reply_id, DeliveryStatus.ZERO)
         receipt = await self._output.deliver(reply)
+        if self._endpoint is not None and not self._io_stopped and not self._failed and receipt.confirmed:
+            self._previous_confirmed = receipt.confirmed
         if self._hotwords is not None:
             self._hotwords.accept(receipt)
         return receipt
@@ -237,6 +269,7 @@ class VoiceChannel:
     def stop_io(self) -> None:
         """同步关闭输入和清除待播；设备和网络请求由 connected 收尾。"""
         self._io_stopped = True
+        self._previous_confirmed = ""
         self._close_hotwords()
         self._close_speaker()
         self._capture.close()
@@ -248,7 +281,7 @@ class VoiceChannel:
         self._segment_turn = None
         self._preroll.clear()
         self._output.interrupt()
-        self._stop_transcription()
+        self._stop_transcription(reason="io_stopped")
 
     def _close_hotwords(self) -> None:
         hotwords, self._hotwords = self._hotwords, None
@@ -341,16 +374,19 @@ class VoiceChannel:
                         self._record_audio(pcm, hot=False)
         self._preroll.clear()
 
-    def _record_audio(self, pcm: bytes, *, hot: bool) -> None:
+    def _record_audio(self, pcm: bytes, *, hot: bool, resumed: bool = False) -> None:
         if self._streaming is not None:
             live = self._stream_turn
             if live is not None and not live.aborted.done():
                 remaining = self._max_recording_bytes - live.recorded_bytes
                 if not live.offer(pcm[:remaining]):
                     _LOG.warning("voice turn dropped (streaming ASR buffer full); turn=%s", live.id)
-                    self._abort_stream_turn()
+                    self._abort_stream_turn(reason="asr_backlog")
                 elif live.recorded_bytes == self._max_recording_bytes:
                     self._finish_turn(ignore_tail=True)
+                elif hot and self._endpoint is not None:
+                    self._endpoint.speech(live.recorded_bytes,
+                                          resume_at=live.recorded_bytes - len(pcm) if resumed else None)
             return
         turn = self._segment_turn
         if turn is not None:
@@ -382,7 +418,9 @@ class VoiceChannel:
         if turn.retry or len(turn.pcm) >= _MIN_SEGMENT_BYTES:
             self._queue_segment(turn, early_bytes=len(turn.pcm))
 
-    def _abort_stream_turn(self) -> None:
+    def _abort_stream_turn(self, *, reason: str = "capture_gap") -> None:
+        if self._endpoint is not None:
+            self._endpoint.reset(reason)
         live, self._stream_turn = self._stream_turn, None
         if live is not None:
             self._turn_result(live, None)
@@ -395,7 +433,7 @@ class VoiceChannel:
     def _close_stream_turn(self) -> None:
         live, self._stream_turn = self._stream_turn, None
         if live is not None and not live.aborted.done():
-            endpoint = monotonic()
+            endpoint = live.endpoint_at if live.endpoint_at is not None else monotonic()
             live.finish(endpoint)
             _LOG.debug("voice turn endpoint detected; turn=%s at_mono_ms=%.0f", live.id, endpoint * 1000)
         self._report_input()
@@ -439,7 +477,11 @@ class VoiceChannel:
         if self._on_input is not None and (text or idle):
             self._on_input(text, False if idle else None)
 
-    def _finish_turn(self, *, ignore_tail: bool = False) -> None:
+    def _finish_turn(self, *, ignore_tail: bool = False, semantic: bool = False) -> None:
+        if self._endpoint is not None and self._stream_turn is not None and not self._stream_turn.aborted.done():
+            reason = ("recording_limit" if ignore_tail else "early" if semantic else
+                      "extended" if self._endpoint.limit > self._end_frames else "default")
+            self._endpoint.finish(self._quiet_frames, reason=reason)
         self._speaking = False
         self._ignoring_tail = ignore_tail
         self._discard_gap = False
@@ -582,12 +624,14 @@ class VoiceChannel:
                     self._hot_frames = 0
                     self._resolve_opening(opening)
             return
+        resumed = hot and self._quiet_frames > 0
         self._quiet_frames = 0 if hot else self._quiet_frames + 1
         self._collect_speaker_frame(hot, pcm)
-        if self._quiet_frames >= self._end_frames:
+        limit = self._endpoint.limit if self._endpoint is not None else self._end_frames
+        if self._quiet_frames >= limit:
             self._finish_turn()
             return
-        self._record_audio(pcm, hot=hot)
+        self._record_audio(pcm, hot=hot, resumed=resumed)
         if self._quiet_frames == self._segment_frames:
             # 只在首次越过短停顿线时尝试，不重置静默计数，不在同一次停顿中反复补交。
             self._offer_segment()
@@ -623,16 +667,38 @@ class VoiceChannel:
             except Exception:
                 self._disable_device(device, "VAD inference failed")
                 return
-            for decision in decisions:
-                if self._failed or self._io_stopped:
-                    break
-                self._process(*decision)
+            self._consume_capture_batch(decisions)
+
+    def _consume_capture_batch(self, decisions: list[tuple[bool, bool, bytes]]) -> None:
+        for decision in decisions:
+            if self._failed or self._io_stopped:
+                return
+            self._process(*decision)
+        if self._endpoint is not None:
+            self._poll_endpoint()
+
+    def _poll_endpoint(self) -> None:
+        endpoint, turn = self._endpoint, self._stream_turn
+        if (endpoint is None or turn is None or not self._speaking or self._failed or self._io_stopped
+                or turn.ended.done() or not endpoint.can_poll(self._quiet_frames)):
+            return
+        sampled_at = self._capture.caught_up_at(self._last_sequence)
+        if sampled_at is None:
+            return
+        cutoff = endpoint.default_cutoff(self._quiet_frames, sampled_at)
+        action = endpoint.poll(self._quiet_frames, cutoff, self._previous_confirmed)
+        if action == "early":
+            if self._capture.try_commit_endpoint(self._last_sequence, turn, cutoff=cutoff):
+                self._finish_turn(semantic=True)
+            else:
+                _LOG.debug("voice endpoint fallback; reason=capture_advanced_or_deadline")
 
     def _disable_device(self, device: AudioDevice, reason: str) -> None:
         if self._failed or self._io_stopped:
             return
         # 不改走文字，不取消模型或工具；当前回复按已发进度失败收尾。
         self._failed = True
+        self._previous_confirmed = ""
         self._close_hotwords()
         self._close_speaker()
         self._speaking = self._ignoring_tail = False
@@ -643,7 +709,7 @@ class VoiceChannel:
         self._segment_turn = None
         self._preroll.clear()
         self._capture.close()
-        self._stop_transcription()
+        self._stop_transcription(reason="device_failed")
         self._output.fail()
         if not self._io_stopped and self._on_input is not None:
             self._on_input(None, False)
@@ -653,8 +719,8 @@ class VoiceChannel:
         except Exception:
             _LOG.warning("voice device could not be closed")
 
-    def _stop_transcription(self) -> None:
-        self._abort_stream_turn()
+    def _stop_transcription(self, *, reason: str) -> None:
+        self._abort_stream_turn(reason=reason)
         if self._stream_in_flight is not None:
             self._stream_in_flight.abort()
         if self._asr_worker is not None and not self._asr_worker.done() and not self._asr_worker.cancelling():
@@ -821,11 +887,20 @@ class VoiceChannel:
         request = _AsrRequest(owner=turn.id)
 
         async def recognize() -> str:
+            accepting_snapshots = True
             try:
                 frames = turn.frames(monotonic)
                 with_hotwords = self._streaming_hotwords
                 snapshot = self.hotword_snapshot if with_hotwords is not None else None
-                if with_hotwords is not None and snapshot is not None and (snapshot.chinese or snapshot.english):
+                if self._streaming_snapshots is not None:
+                    def update(transcript: TranscriptSnapshot) -> None:
+                        if (accepting_snapshots and self._stream_turn is turn
+                                and self._speaking and not turn.ended.done()):
+                            assert self._endpoint is not None
+                            self._endpoint.update(transcript)
+
+                    text = await self._streaming_snapshots(frames, update, snapshot)
+                elif with_hotwords is not None and snapshot is not None and (snapshot.chinese or snapshot.english):
                     text = await with_hotwords(frames, snapshot)
                 else:
                     text = await streaming.transcribe_stream(frames)
@@ -834,6 +909,10 @@ class VoiceChannel:
                     raise AsrError("asr_premature_result")
                 return text
             finally:
+                # 适配器失败与收音批次就绪可能同时发生，不能等外层 worker 回收才作废。
+                accepting_snapshots = False
+                if self._endpoint is not None and self._stream_turn is turn and not turn.ended.done():
+                    self._endpoint.reset("asr_failed")
                 request.finished_at = monotonic()
 
         task = asyncio.create_task(recognize())
@@ -887,6 +966,8 @@ class VoiceChannel:
         finally:
             self._stream_in_flight = None
             if not text:
+                if self._stream_turn is turn and self._endpoint is not None:
+                    self._endpoint.reset("asr_failed")
                 turn.abort()
             request = self._asr_request
             if (request is not None and request.owner is turn.id and not request.task.done()
