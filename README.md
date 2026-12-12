@@ -211,6 +211,14 @@ AGENT_COMPANION_CAMPP_SMOKE_MODEL=models/3dspeaker_speech_campplus_sv_zh_en_16k-
 - 不确定、低概率、错误、超时或过期结果均回退；转写改写会撤销基于旧文本的判断和延长，同次停顿不重发。没有可信转写末点时不能提前收尾。首段可凭新增的实质文字判断是否延长；续说后，快照必须有可信末点进入本段，或在没有末点时同时具备实质追加文字和落在本段人声内的可信句子或末词起点。只有文字增加、没有时间归属证据时维持默认静默，不消耗这次停顿的判定机会。百炼中间事件可能缺少可用时间戳或赶不上原截止，因此并非每次停顿都能判定或提早结束。
 - `log_level = "DEBUG"` 可观察类别、类别概率、置信度、耗时、动作或回退原因及静默时长变化。新增的判停日志不记录对话正文；程序其他 DEBUG 日志可能包含语音内容，请勿直接分享完整日志。
 
+**排查判停耗时。** 启用决策模型后，按 `turn` 找同一话轮，按 `pause` 区分其中的连续停顿。先看最终转写成功时的 `voice turn latency`：`speech_to_transcript_ms` 是本地 VAD 处理最后一帧人声到最终文本就绪的总耗时，分为确认停口前的 `speech_to_endpoint_ms` 和 ASR 收尾的 `endpoint_to_transcript_ms`。`asr_start_ms`、`first_snapshot_ms` 分别从话轮建立算到 ASR 读取首帧、收到首个非空快照，不要再加进总耗时。
+
+若停口前耗时较长，查看 `voice endpoint latency`。每次进入探测的停顿结束或作废时汇总一次，未探测就正常停口也会记录；过短的停顿不逐一打印。`reason` 表示怎样结束（`speech_resumed` 表示用户续说），`fallback` 表示没有采纳判定的原因。时间单位为毫秒，未到达或不可用记为 `-`。
+
+- `speech_to_probe_ms`：最后一帧人声到首次检查判停条件。`probe_to_request_ms`：首次检查到安排请求，**包含**等可用转写的 `asr_wait_ms`。已有转写时等待为 0；一直没有则计到停顿结束。
+- `budget_ms` 是请求预算，不是耗时。`queue_ms` 是异步任务排队时间，`model_ms` 是调用适配器到返回、失败或取消的时间。百炼提供的 `server_ms` 是服务端自报耗时，不能再与 `model_ms` 相加。
+- `result_to_poll_ms`：模型调用结束到收音循环复核。`poll_to_end_ms`：复核后到本次停顿结束，包括继续等待的时间。`speech_to_end_ms` 是本次停顿的本地总耗时，与 `voice endpoint closed` 中按音频帧计算的 `quiet_ms`、相对默认静默的 `delta_ms` 口径不同。
+
 **通话文件 ASR（MiniMax）：可选提前分段。** 在 `[voice]` 中设置 `segment_pause_seconds = 0.4`，`silence_seconds` 可继续用 `1`。两个阈值均向上取整为 32 毫秒帧，短停顿必须比话轮结束早至少一帧。不填写 `segment_pause_seconds` 就整轮录完再转写（封顶时立即提交、仍等本地停口才交付）；需要回退时，注释掉该配置并重启。流式 ASR 不做文件分段，飞书语音条的转写也不受此开关影响。
 
 - 已录到当前未转写段满 10 秒，且遇到短停顿时，如果 ASR 空闲，就提前转写这一段。没有停顿不强切；忙时续录，同一次停顿只尝试一次。切段不重置静默计时或本轮累计录音长度。

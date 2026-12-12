@@ -22,7 +22,7 @@ from .playback import VoiceOutput
 from .speaker import CallSpeaker, EnrollmentTurn, OpeningAudio, OpeningGate
 from .tts import StreamingTTS
 from .vad import INPUT_BYTES, INPUT_RATE, SAMPLE_BYTES, VoiceDetector, VoiceSetupError, silence_frames
-from .voice_endpoint import VoiceEndpoint
+from .voice_endpoint import VoiceEndpoint, elapsed_ms
 from .voice_hotwords import CallHotwords
 from .voice_segments import SegmentJob, SegmentedTurn
 from .voice_stream import StreamingTurn
@@ -343,6 +343,8 @@ class VoiceChannel:
             if self._streaming is not None:
                 if self._pending < _MAX_ASR_TURNS:
                     turn = self._stream_turn = StreamingTurn(monotonic())
+                    if self._endpoint is not None:
+                        self._endpoint.begin(turn.id)
                     self._enqueue_turn(turn)
                 else:
                     _LOG.warning("voice turn dropped (asr backlog)")
@@ -481,7 +483,7 @@ class VoiceChannel:
         if self._endpoint is not None and self._stream_turn is not None and not self._stream_turn.aborted.done():
             reason = ("recording_limit" if ignore_tail else "early" if semantic else
                       "extended" if self._endpoint.limit > self._end_frames else "default")
-            self._endpoint.finish(self._quiet_frames, reason=reason)
+            self._stream_turn.last_speech_at = self._endpoint.finish(self._quiet_frames, reason=reason)
         self._speaking = False
         self._ignoring_tail = ignore_tail
         self._discard_gap = False
@@ -691,7 +693,7 @@ class VoiceChannel:
             if self._capture.try_commit_endpoint(self._last_sequence, turn, cutoff=cutoff):
                 self._finish_turn(semantic=True)
             else:
-                _LOG.debug("voice endpoint fallback; reason=capture_advanced_or_deadline")
+                endpoint.reject_early()
 
     def _disable_device(self, device: AudioDevice, reason: str) -> None:
         if self._failed or self._io_stopped:
@@ -897,6 +899,8 @@ class VoiceChannel:
                         if (accepting_snapshots and self._stream_turn is turn
                                 and self._speaking and not turn.ended.done()):
                             assert self._endpoint is not None
+                            if turn.first_snapshot_at is None and transcript.text.strip():
+                                turn.first_snapshot_at = monotonic()
                             self._endpoint.update(transcript)
 
                     text = await self._streaming_snapshots(frames, update, snapshot)
@@ -977,6 +981,14 @@ class VoiceChannel:
         if text and ready_at is not None and turn.endpoint_at is not None and not self._failed and not self._io_stopped:
             _LOG.debug("voice turn transcript ready; turn=%s at_mono_ms=%.0f endpoint_to_transcript_ms=%.0f",
                        turn.id, ready_at * 1000, (ready_at - turn.endpoint_at) * 1000)
+            if self._endpoint is not None and _LOG.isEnabledFor(logging.DEBUG):
+                _LOG.debug("voice turn latency; turn=%s asr_start_ms=%s first_snapshot_ms=%s "
+                           "speech_to_endpoint_ms=%s endpoint_to_transcript_ms=%s speech_to_transcript_ms=%s",
+                           turn.id,
+                           elapsed_ms(turn.opened_at, turn.started.result()),
+                           elapsed_ms(turn.opened_at, turn.first_snapshot_at),
+                           elapsed_ms(turn.last_speech_at, turn.endpoint_at),
+                           elapsed_ms(turn.endpoint_at, ready_at), elapsed_ms(turn.last_speech_at, ready_at))
         self._report_input(self._turn_result(turn, text))
 
     async def _transcribe(self) -> None:

@@ -53,7 +53,8 @@ class BailianDecisionModel:
         except httpx.HTTPError:
             raise BailianDecisionError("decision_transport_failed") from None
         try:
-            answer = json.loads(body, object_pairs_hook=_unique_object)["answers"][_QUESTION]
+            payload = json.loads(body, object_pairs_hook=_unique_object)
+            answer = payload["answers"][_QUESTION]
             choice, probabilities, confidence = answer["choice"], answer["probabilities"], answer["confidence"]
             if (answer["type"] != "choice" or not isinstance(choice, str) or choice not in criteria
                     or not isinstance(probabilities, dict) or probabilities.keys() != criteria.keys()
@@ -63,4 +64,8 @@ class BailianDecisionModel:
                 raise ValueError
         except (ValueError, KeyError, TypeError, RecursionError):
             raise BailianDecisionError("decision_invalid_response") from None
-        return DecisionResult(choice, probabilities, confidence)
+        # 诊断字段异常不影响合法的分类结果，也不透传任意服务端内容。
+        latency = payload.get("latency_ms")
+        if type(latency) not in (int, float) or not 0 <= latency < math.inf:
+            latency = None
+        return DecisionResult(choice, probabilities, confidence, server_ms=latency)

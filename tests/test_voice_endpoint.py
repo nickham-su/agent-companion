@@ -90,6 +90,82 @@ class VoiceEndpointTests(unittest.IsolatedAsyncioTestCase):
         model.release.set()
         await _until(lambda: voice._endpoint._worker is not None and voice._endpoint._worker.done())
 
+    async def test_latency_separates_snapshot_wait_scheduling_model_review_and_asr_finish(self):
+        callbacks = []
+
+        async def snapshots(frames, emit, _):
+            await anext(frames)
+            callbacks.append(emit)
+            async for _ in frames:
+                pass
+            return "合成终稿"
+
+        model = _Model()
+        now = 100.0
+        with (self.assertLogs("agent_companion.speech", "DEBUG") as logs,
+              patch("agent_companion.speech.voice.monotonic", new=lambda: now),
+              patch("agent_companion.speech.voice_endpoint.monotonic", new=lambda: now)):
+            voice = await self._channel(model, snapshots=snapshots)
+            voice._previous_confirmed = "合成上下文"
+            self._frames(voice, 3, hot=True)
+            turn = voice._turns.popleft()
+            now = 100.050
+            worker = asyncio.create_task(voice._transcribe_stream(turn))
+            await _until(lambda: callbacks)
+            now = 100.352
+            self._frames(voice, 11)  # 首次探测时，还没有转写。
+            now = 100.402
+            callbacks[0](TranscriptSnapshot("合成中间结果", 96))
+            now = 100.416
+            self._frames(voice, 2)
+            now = 100.421
+            await _until(lambda: model.calls)
+            now = 100.509
+            await self._ready(voice, model)
+            now = 100.544
+            self._frames(voice, 4)
+            now = 100.593
+            await asyncio.wait_for(worker, 1)
+
+        messages = [r.getMessage() for r in logs.records]
+        pause, = [m for m in messages if m.startswith("voice endpoint latency;")]
+        self.assertIn(f"turn={turn.id} pause=1 reason=early fallback=-", pause)
+        self.assertIn("speech_to_probe_ms=352 asr_wait_ms=50 probe_to_request_ms=64 budget_ms=300", pause)
+        self.assertIn("queue_ms=5 model_ms=88 server_ms=- result_to_poll_ms=35 poll_to_end_ms=0 "
+                      "speech_to_end_ms=544", pause)
+        self.assertIn(f"voice turn latency; turn={turn.id} asr_start_ms=50 first_snapshot_ms=402 "
+                      "speech_to_endpoint_ms=544 endpoint_to_transcript_ms=49 speech_to_transcript_ms=593", messages)
+        self.assertNotIn("合成", "\n".join(messages))
+
+    async def test_latency_distinguishes_cancelled_pause_from_next_pause_without_transcript(self):
+        model = _Model()
+        now = 100.0
+        with (self.assertLogs("agent_companion.speech.voice_endpoint", "DEBUG") as logs,
+              patch("agent_companion.speech.voice.monotonic", new=lambda: now),
+              patch("agent_companion.speech.voice_endpoint.monotonic", new=lambda: now)):
+            voice = await self._channel(model)
+            self._frames(voice, 3, hot=True)
+            turn = voice._stream_turn
+            now = 100.352
+            await self._request(voice, model)
+            now = 100.416
+            self._frames(voice, 1, hot=True)
+            await _until(model.cancelled.is_set)
+            now = 100.768
+            self._frames(voice, 11)
+            now = 101.440
+            self._frames(voice, 21)
+
+        first, second = [s for s in logs.output if "voice endpoint latency;" in s]
+        self.assertIn(f"turn={turn.id} pause=1 reason=speech_resumed", first)
+        self.assertIn("asr_wait_ms=0", first)
+        self.assertIn("model_ms=64 server_ms=- result_to_poll_ms=-", first)
+        self.assertIn(f"turn={turn.id} pause=2 reason=default fallback=no_fresh_transcript", second)
+        self.assertIn("asr_wait_ms=672 probe_to_request_ms=-", second)
+        self.assertIn("model_ms=-", second)
+        self.assertIn("speech_to_end_ms=1024", second)
+        self.assertEqual(len(model.calls), 1)
+
     async def test_early_requires_exact_pcm_coverage_including_preroll(self):
         for coverage, early in (("covered", True), (None, False), (96, False)):
             with self.subTest(coverage=coverage):
@@ -294,8 +370,13 @@ class VoiceEndpointTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(voice._stream_turn)
                 self.assertNotIn("synthetic detail", "\n".join(logs.output))
                 self.assertNotIn("合成话轮", "\n".join(logs.output))
+                summary, = [s for s in logs.output if "voice endpoint latency;" in s]
+                self.assertIn("reason=default", summary)
+                self.assertRegex(summary, r"model_ms=\d+ ")
+                self.assertRegex(summary, r"poll_to_end_ms=\d+ ")
                 if timeout:
                     self.assertTrue(any("reason=timeout" in line for line in logs.output))
+                    self.assertIn("fallback=timeout", summary)
 
     async def test_requires_whole_batch_no_backlog_and_default_wins_at_boundary(self):
         for race in ("speech", "gap", "backlog", "deadline", "cap"):

@@ -34,6 +34,15 @@ class BailianDecisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.choice, "a")
         self.assertEqual(result.probabilities["a"], 0.95)
         self.assertEqual(result.confidence, 0.6)
+        self.assertIsNone(result.server_ms)
+
+    async def test_optional_server_latency_is_diagnostic_only(self):
+        for value, expected in ((52.9, 52.9), (0, 0), (-1, None), (True, None), ("invalid", None), (None, None)):
+            with self.subTest(value=value):
+                response = {"answers": {"classification": _ANSWER}, "latency_ms": value}
+                result = await self._classify(lambda _: httpx.Response(200, json=response))
+                self.assertEqual(result.choice, "a")
+                self.assertEqual(result.server_ms, expected)
 
     async def test_malformed_answer_never_leaks_payload(self):
         for answer in (None, {}, _ANSWER | {"choice": "private fixture"}, _ANSWER | {"type": "noul"},

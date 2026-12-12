@@ -172,7 +172,7 @@ workspace_id = "decision-fixture"
             self.assertTrue(request.headers.get("Authorization") == "Bearer synthetic-decision")
             requests.append(json.loads(request.content))
             decision_entered.set()
-            return httpx.Response(200, json={"answers": {"classification": {
+            return httpx.Response(200, json={"latency_ms": 52.9, "answers": {"classification": {
                 "type": "choice", "choice": "done", "confidence": 0.42,
                 "probabilities": {"done": 0.98, "continuing": 0.01, "uncertain": 0.01},
             }}})
@@ -243,13 +243,17 @@ workspace_id = "decision-fixture"
 
         async with _settings(config) as settings:
             async with asyncio.timeout(3):
-                with (patch("agent_companion.__main__.httpx.AsyncClient", side_effect=client),
+                with (self.assertLogs("agent_companion.speech.voice_endpoint", "DEBUG") as logs,
+                      patch("agent_companion.__main__.httpx.AsyncClient", side_effect=client),
                       patch.object(BailianConnection, "_open", autospec=True, side_effect=open_ws),
                       patch("agent_companion.channels.feishu.macos_calls.MacCallDesktop"),
                       patch("agent_companion.channels.audio.macos.MacAudioDevice", return_value=device),
                       patch("agent_companion.speech.vad.SileroVAD", return_value=_Vad()),
                       patch("agent_companion.app.run_private_chats", side_effect=run_chats)):
                     await _serve(settings, discovery=self._discovery(), roles=configured_roles())
+        timing, = [line for line in logs.output if "voice endpoint latency;" in line]
+        self.assertIn("server_ms=52.9", timing)
+        self.assertNotIn("合成", "\n".join(logs.output))
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0]["state"], {"previous_assistant": "合成已播报部分。", "user_transcript": "合成中间文本"})
         self.assertTrue(all(client.is_closed for client in clients))
