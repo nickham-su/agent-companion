@@ -1,7 +1,7 @@
 """飞书账号统一搜索私聊，文字回复、转写回显和通知独立发送。"""
 
 import asyncio
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -207,6 +207,25 @@ def _chat_digest(chat_id: str) -> str:
 
 
 _FilterReason = Literal["non_p2p", "unsupported_type", "bot_sender", "same_account", "out_of_window"]
+_LOG_TYPES = SUPPORTED_TYPES | {"file", "media", "sticker", "interactive", "share_chat", "share_user", "system",
+                                "merge_forward", "hongbao", "share_calendar_event", "calendar", "video_chat"}
+
+
+def _log_type(value: object) -> str:
+    # 不把接口返回的任意字符串带到日志里。
+    if not isinstance(value, str) or not value:
+        return "invalid"
+    return value if value.lower() in _LOG_TYPES else "other"
+
+
+def _created_second(stamp: object) -> int | None:
+    if not isinstance(stamp, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(stamp)
+        return int(dt.timestamp()) if dt.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _preview_chars(row: object) -> int | None:
@@ -241,13 +260,9 @@ def _search_hit(row: object, account: ChannelUser) -> FeishuCandidate | _FilterR
     mid, chat, stamp = meta.get("message_id"), meta.get("chat_id"), meta.get("create_time")
     if user is None or not _valid_id(mid, "om") or not _valid_id(chat, "oc") or not isinstance(stamp, str):
         raise CliError("cli_invalid_search_hit")
-    try:
-        dt = datetime.fromisoformat(stamp)
-        if dt.tzinfo is None:
-            raise ValueError
-        created = int(dt.timestamp())
-    except (ValueError, OverflowError, OSError):
-        raise CliError("cli_invalid_search_time") from None
+    created = _created_second(stamp)
+    if created is None:
+        raise CliError("cli_invalid_search_time")
     return FeishuCandidate(mid, user.key, _chat_digest(chat), kind, created)
 
 
@@ -398,6 +413,10 @@ class FeishuPoller:
         self._window: _ScanWindow | None = None
         self._right_segments: list[_ScanWindow] = []
         self._scan_retry_at = 0
+        # 查询范围在启动时固定，避免同一分页中途切换筛选条件。交付始终执行本地私聊核验。
+        self._search_all = _LOG.isEnabledFor(logging.DEBUG)
+        self._first_seen: OrderedDict[bytes, int] = OrderedDict()
+        self._last_search_range = range(0)
 
     def note_input(self) -> None:
         self._last_input_at = monotonic()
@@ -423,38 +442,74 @@ class FeishuPoller:
         self._window = _ScanWindow(window.start, mid, window.page_size)
         raise CliError("cli_window_limit")
 
+    def _describe_hit(self, row: object, observed: int, decision: str) -> dict:
+        meta = row.get("meta_data") if isinstance(row, dict) else None
+        if not isinstance(meta, dict):
+            meta = {}
+        p2p = meta.get("is_p2p_chat")
+        mid = meta.get("message_id")
+        created = _created_second(meta.get("create_time"))
+        age = None
+        late_hint = False
+        if _valid_id(mid, "om"):
+            # 仅在进程内按摘要记首次观察时间，回查命中不能让延迟越报越大。
+            key = sha256(mid.encode("ascii")).digest()
+            late_hint = key not in self._first_seen and created is not None and created in self._last_search_range
+            first = self._first_seen.setdefault(key, observed)
+            if len(self._first_seen) > _MAX_WINDOW_MESSAGES:
+                self._first_seen.popitem(last=False)
+            if created is not None:
+                age = first - created
+        return {"type": _log_type(meta.get("type")), "p2p": p2p if isinstance(p2p, bool) else None,
+                "first_age_s": age, "late_hint": late_hint, "decision": decision}
+
+    def _log_page(self, number: int, items: list, decisions: list[str], observed: int, query_ms: float,
+                  error: CliError | None = None) -> None:
+        lengths = [_preview_chars(row) for row in items]
+        results = [self._describe_hit(row, observed, decisions[i] if i < len(decisions) else "unchecked")
+                   for i, row in enumerate(items)]
+        if error is not None:
+            _LOG.debug("Feishu search hit parse failed; page=%d position=%d returned=%d "
+                       "returned_chars=%s reason=%s query_ms=%.0f results=%s",
+                       number, len(decisions) + 1, len(items), _char_list(lengths), error, query_ms,
+                       json.dumps(results, separators=(",", ":")))
+            return
+        kept = [length for length, decision in zip(lengths, decisions) if decision in ("candidate", "duplicate")]
+        unique = [length for length, decision in zip(lengths, decisions) if decision == "candidate"]
+        _LOG.debug("Feishu search page; page=%d returned=%d returned_chars=%s "
+                   "after_filter=%d after_filter_chars=%s after_dedupe=%d after_dedupe_chars=%s "
+                   "query_ms=%.0f results=%s",
+                   number, len(items), _char_list(lengths), len(kept), _char_list(kept), len(unique),
+                   _char_list(unique), query_ms, json.dumps(results, separators=(",", ":")))
+
     async def _collect(self, window: _ScanWindow) -> bool:
         if window.completed:
             return True
         debug = _LOG.isEnabledFor(logging.DEBUG)
         for _ in range(_MAX_PAGES):
+            items: list = []
+            decisions: list[str] = []
             try:
+                started = monotonic() if debug else 0.0
                 items, token = await self._discovery.search_page(
-                    window.start, window.end, window.token, page_size=window.page_size)
+                    window.start, window.end, window.token, page_size=window.page_size, private_only=not self._search_all)
+                if debug and items:
+                    query_ms = (monotonic() - started) * 1000
+                    observed = int(self._clock())
                 if token is not None and token in window.tokens:
                     self._window = window.restart()
                     raise CliError("cli_page_cycle")
                 page: dict[str, FeishuCandidate] = {}
                 filter_reasons: Counter[_FilterReason] = Counter()
-                returned_chars = [_preview_chars(row) for row in items] if debug else []
-                kept_chars: list[int | None] = []
-                unique_chars: list[int | None] = []
-                for index, row in enumerate(items):
-                    try:
-                        hit = _search_hit(row, self._account)
-                    except CliError as exc:
-                        _LOG.debug("Feishu search hit parse failed; page=%d position=%d returned=%d "
-                                   "returned_chars=%s reason=%s",
-                                   window.pages + 1, index + 1, len(items), _char_list(returned_chars), exc)
-                        raise
+                for row in items:
+                    hit = _search_hit(row, self._account)
+                    if not isinstance(hit, str) and not window.start <= hit.created_second < window.end:
+                        hit = "out_of_window"
                     if isinstance(hit, str):
                         filter_reasons[hit] += 1
+                        if debug:
+                            decisions.append(hit)
                         continue
-                    if not window.start <= hit.created_second < window.end:
-                        filter_reasons["out_of_window"] += 1
-                        continue
-                    if debug:
-                        kept_chars.append(returned_chars[index])
                     mid = hit.message_id
                     previous = page.get(mid) or window.hits.get(mid)
                     if previous is not None and previous != hit:
@@ -463,19 +518,20 @@ class FeishuPoller:
                     if previous is None and not self._history.feishu_inbound_seen(mid):
                         page[mid] = hit
                         if debug:
-                            unique_chars.append(returned_chars[index])
+                            decisions.append("candidate")
+                    elif debug:
+                        decisions.append("duplicate")
                 if debug and items:
-                    _LOG.debug("Feishu search page; page=%d returned=%d returned_chars=%s "
-                               "after_filter=%d after_filter_chars=%s after_dedupe=%d after_dedupe_chars=%s",
-                               window.pages + 1, len(items), _char_list(returned_chars),
-                               len(kept_chars), _char_list(kept_chars), len(page), _char_list(unique_chars))
+                    self._log_page(window.pages + 1, items, decisions, observed, query_ms)
             except CliStdoutLimit:
                 if window.page_size == MIN_PAGE_SIZE:
                     self._pause_scan()
                     raise CliError("cli_single_result_output_limit") from None
                 self._window = window.restart(page_size=max(MIN_PAGE_SIZE, window.page_size // 2))
                 return False
-            except CliError:
+            except CliError as exc:
+                if debug and items:
+                    self._log_page(window.pages + 1, items, decisions, observed, query_ms, exc)
                 window.failures += 1
                 if window.token is not None and window.failures >= 3:
                     self._window = window.restart()
@@ -514,9 +570,12 @@ class FeishuPoller:
             user = parse_open_id(hit.peer_open_id)
             if user is None or not _valid_id(chat, "oc") or _chat_digest(chat) != hit.chat_digest:
                 continue
+            if row.get("msg_type") != hit.kind:
+                _LOG.debug("Feishu detail type mismatch; search_type=%s detail_type=%s action=deferred",
+                           _log_type(hit.kind), _log_type(row.get("msg_type")))
+                continue
             raw = incoming(row, user=user, account=self._account)
-            if (raw is None or not raw.content or raw.kind != hit.kind
-                    or raw.created_ms // 1000 != hit.created_second):
+            if raw is None or not raw.content or raw.created_ms // 1000 != hit.created_second:
                 continue
             accepted[mid] = raw if raw.created_ms >= self._private_started_ms else None
         return accepted
@@ -631,6 +690,9 @@ class FeishuPoller:
                 return
             stage = "record"
             self._record(window.end, now, window.hits, window.details)
+            if debug:
+                # 空结果也算已覆盖；失败、未取完的分页和重启前的水位不作为晚返回的证据。
+                self._last_search_range = range(window.start, window.end)
             if window.oversized:
                 _LOG.warning("Feishu single-message detail output limit; deferred=%d", window.oversized)
             self._window = None
@@ -671,8 +733,9 @@ class FeishuPoller:
     async def run(self) -> None:
         """不重叠轮询，长批次完成后跳过错过的时钟刻度。"""
         next_tick = monotonic()
-        _LOG.info("Feishu global search started; interval_s=%d idle_interval_s=%d idle_after_s=%d overlap_s=%d",
-                  _POLL_SECONDS, _IDLE_POLL_SECONDS, _IDLE_AFTER_SECONDS, _OVERLAP_SECONDS)
+        _LOG.info("Feishu global search started; interval_s=%d idle_interval_s=%d idle_after_s=%d overlap_s=%d scope=%s",
+                  _POLL_SECONDS, _IDLE_POLL_SECONDS, _IDLE_AFTER_SECONDS, _OVERLAP_SECONDS,
+                  "all_visible" if self._search_all else "private_users")
         try:
             while True:
                 try:

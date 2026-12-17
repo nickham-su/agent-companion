@@ -5,6 +5,7 @@ database = "db-search.sqlite3"  # 搜索版使用新路径；保留旧库，不�
 # 用户工作区的共同根目录；子目录按用户分配、按需创建，不是沙箱。
 workspace_root = "workspaces"
 # 日志只写标准输出，部署默认 WARNING；排查时改为 DEBUG，修改后重启。
+# DEBUG 会将飞书搜索扩大到时间窗口内的全部可见结果（含群聊和机器人），仍只处理真人私聊。
 log_level = "WARNING"
 # 真实 Key 只填写在本机私有配置中；Agent 的语言模型由各自的 model_id 选择。
 asr_model = "minimax_asr"  # 引用 models.asr 下的 ID；也可选 "bailian_asr"。语音条和实时通话共用

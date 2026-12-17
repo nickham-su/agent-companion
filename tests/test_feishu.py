@@ -830,6 +830,55 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
                 await poller.poll_once()
         self.assertEqual([argv[3] for argv, _ in runner.calls], [_SEARCH, _SEARCH])
 
+    async def test_debug_search_observes_all_types_and_first_age_but_only_fetches_private_text(self):
+        clock, received, requests = [110], [], []
+        private = _raw("om_late", 102_000, "text", {"text": "synthetic body"})
+        group = _raw("om_group", 110_000, "text", {}, chat="oc_group")  # 正好在上一轮的右边界，不算迟到。
+        bot = _raw("om_bot", 104_000, "text", {}, sender="cli_synthetic", sender_type="bot")
+        file = _raw("om_file", 105_000, "FILE", {})
+        own = _raw("om_self", 106_000, "text", {}, sender=_SELF)
+        hits = [_hit(group, p2p=False), _hit(bot), _hit(file), _hit(own), _hit(private)]
+        hits[-1]["meta_data"]["type"] = "TEXT"
+
+        async def runner(argv, data, timeout):
+            requests.append(argv[3])
+            if argv[3] == _SEARCH:
+                self.assertEqual(set(json.loads(data)["filter"]), {"time_range"})
+                self.assertEqual(_search_bounds(data), (100, clock[0]))
+                return _success({"items": [] if clock[0] == 110 else hits, "has_more": False})
+            self.assertEqual(json.loads(argv[5])["message_ids"], ["om_late"])
+            return _success({"items": [private]})
+
+        cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
+        with (closing(History(":memory:")) as history,
+              self.assertLogs("agent_companion.channels.feishu.channel", level="DEBUG") as logs):
+            poller = _poller(history, received.extend, cli, _ASR(), clock)
+            for now in (110, 160, 170):
+                clock[0] = now
+                await poller.poll_once()
+            for row in (group, bot, file, own):
+                self.assertFalse(history.feishu_inbound_seen(row["message_id"]))
+                self.assertIsNone(history.feishu_recovery_candidate(row["message_id"]))
+        self.assertEqual(requests, [_SEARCH, _SEARCH, _MGET, _SEARCH])
+        self.assertEqual(len(received), 1)
+        pages = [line for line in logs.output if "Feishu search page;" in line]
+        self.assertEqual(len(pages), 2)
+        self.assertIn("query_ms=", pages[0])
+        first, repeat = (json.loads(line.split(" results=")[1]) for line in pages)
+        self.assertEqual([r["decision"] for r in first],
+                         ["non_p2p", "bot_sender", "unsupported_type", "same_account", "candidate"])
+        self.assertFalse(first[0]["p2p"])
+        self.assertEqual(first[2]["type"], "FILE")
+        self.assertEqual(first[-1]["type"], "TEXT")
+        self.assertEqual(repeat[-1]["decision"], "duplicate")
+        self.assertFalse(first[0]["late_hint"])
+        self.assertTrue(first[-1]["late_hint"])
+        self.assertFalse(any(r["late_hint"] for r in repeat))
+        for results in (first, repeat):
+            self.assertEqual([r["first_age_s"] for r in results], [50, 56, 55, 54, 58])
+        for sensitive in ("om_late", "oc_group", "cli_synthetic", _PEER, _SELF, "synthetic body"):
+            self.assertNotIn(sensitive, "\n".join(logs.output))
+
     async def test_search_diagnostics_distinguish_filtered_duplicate_and_recorded(self):
         clock, runner = [120], _Runner()
         cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
@@ -1169,7 +1218,8 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
             return _success({"items": [variants.popleft()]})
 
         cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
-        with closing(History(":memory:")) as history:
+        with (closing(History(":memory:")) as history,
+              self.assertLogs("agent_companion.channels.feishu.channel", level="DEBUG") as logs):
             poller = _poller(history, lambda batch: history.append(_SESSION, (item.message for item in batch)), cli, _ASR(), clock)
             for step in range(5):
                 await poller.poll_once()
@@ -1178,6 +1228,8 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
                 clock[0] += 10 * 2 ** step
             await poller.poll_once()
             self.assertEqual([row.message.content for row in history.tail(_SESSION, 10)], ["verified"])
+        self.assertIn("Feishu detail type mismatch; search_type=text detail_type=post action=deferred",
+                      "\n".join(logs.output))
 
     async def test_details_respect_batch_limit_and_keep_already_verified_parts(self):
         clock, requested = [110], []

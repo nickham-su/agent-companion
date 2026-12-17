@@ -236,16 +236,19 @@ class FeishuDiscovery(_UserCLI):
         return user
 
     async def search_page(self, start: int, end: int, token: str | None, *,
-                          page_size: int = DEFAULT_SEARCH_PAGE_SIZE) -> tuple[list, str | None]:
+                          page_size: int = DEFAULT_SEARCH_PAGE_SIZE, private_only: bool = True) -> tuple[list, str | None]:
         if type(page_size) is not int or not MIN_PAGE_SIZE <= page_size <= MAX_PAGE_SIZE:
             raise ValueError("invalid Feishu search page size")
         params = {"page_size": page_size, "user_id_type": "open_id"}
         if token is not None:
             params["page_token"] = token
-        payload = {"query": "", "filter": {"chat_type": "p2p", "from_types": ["user"], "time_range": {
+        filters: dict[str, object] = {"time_range": {
             "start_time": datetime.fromtimestamp(start, timezone.utc).isoformat(),
             "end_time": datetime.fromtimestamp(end, timezone.utc).isoformat(),
-        }}}
+        }}
+        if private_only:
+            filters.update(chat_type="p2p", from_types=["user"])
+        payload = {"query": "", "filter": filters}
         result = await self._run(("api", "POST", _MESSAGES + "/search", "--params", _json_bytes(params).decode(),
                                   "--data", "-"), data=_json_bytes(payload))
         data = _success_data(result)
