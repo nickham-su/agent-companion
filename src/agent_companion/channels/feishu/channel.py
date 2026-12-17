@@ -16,17 +16,16 @@ from typing import Literal
 
 from ...images import MAX_MEDIA_BYTES
 from ...protocol import (ChannelUser, DeliveryStatus, MessageDelivery, Receipt, ReplyDelivery, ReplyInfo, ReplyStream,
-                         TextSendResult)
+                         Text, TextSendResult)
 from ...speech.asr import FileASR
 from ...storage.sqlite import FeishuCandidate, FeishuRaw, History, is_sqlite_lock_error
 from ...workspace import Workspace
 from .cli import (DEFAULT_SEARCH_PAGE_SIZE, MAX_MGET_SIZE, MIN_PAGE_SIZE, CliError, CliStdoutLimit, FeishuCLI,
                   FeishuDiscovery, _valid_id, parse_open_id)
-from .messages import NORMALIZE_ERRORS, SUPPORTED_TYPES, IncomingMessage, MessageNormalizer, incoming
+from .messages import NORMALIZE_ERRORS, SUPPORTED_TYPES, IncomingMessage, MessageFormatError, MessageNormalizer, incoming
 
 
 _LOG = logging.getLogger(__name__)
-_LOG_SEARCH_WINDOWS = False  # 逐轮搜索摘要只在临时排查时启用。
 _POLL_SECONDS = 10
 _IDLE_POLL_SECONDS = 30
 _IDLE_AFTER_SECONDS = 3600
@@ -210,6 +209,16 @@ def _chat_digest(chat_id: str) -> str:
 _FilterReason = Literal["non_p2p", "unsupported_type", "bot_sender", "same_account", "out_of_window"]
 
 
+def _preview_chars(row: object) -> int | None:
+    """搜索只提供摘要；没有摘要时不能推断正文长度。"""
+    preview = row.get("display_info") if isinstance(row, dict) else None
+    return len(preview) if isinstance(preview, str) else None
+
+
+def _char_list(lengths: list[int | None]) -> str:
+    return json.dumps(lengths, separators=(",", ":"))
+
+
 def _search_hit(row: object, account: ChannelUser) -> FeishuCandidate | _FilterReason:
     meta = row.get("meta_data") if isinstance(row, dict) else None
     if not isinstance(meta, dict) or type(meta.get("is_p2p_chat")) is not bool:
@@ -259,20 +268,37 @@ class FeishuInput:
         received = []
         private_text: set[int] = set()
         audio = []
-        for row in self._history.read_feishu_raw(user.key, batch_id):
+        debug = _LOG.isEnabledFor(logging.DEBUG)
+        text_chars: list[int | None] = []
+        failed = 0
+        for position, row in enumerate(self._history.read_feishu_raw(user.key, batch_id), 1):
             raw = IncomingMessage(*row)
             normalized = None
             try:
                 normalized = await self._normalizer.normalize(raw)
-            except NORMALIZE_ERRORS:
-                if raw.kind != "audio":
-                    _LOG.warning("Feishu input could not be normalized")
+            except NORMALIZE_ERRORS as exc:
+                failed += 1
+                # 格式错误只含本地固定诊断码；下载和转写异常不输出异常正文。
+                reason = str(exc) if isinstance(exc, MessageFormatError) else type(exc).__name__
+                _LOG.warning("Feishu input could not be normalized; kind=%s position=%d raw_chars=%d reason=%s",
+                             raw.kind, position, len(raw.content), reason)
+            if debug:
+                if raw.kind == "text" and isinstance(normalized, str):
+                    text_chars.append(len(normalized))
+                elif isinstance(normalized, tuple):
+                    text_chars.append(sum(len(part.text) for part in normalized if isinstance(part, Text)))
+                else:
+                    text_chars.append(None)
             if raw.kind == "audio":
                 audio.append(normalized if isinstance(normalized, str) else None)
             if normalized is not None:
                 if raw.kind == "text" and isinstance(normalized, str) and normalized.strip():
                     private_text.add(len(received))
                 received.append(normalized)
+        # 同一用户的批次可能跨多个搜索页，限制单行长度。
+        for start in range(0, len(text_chars), MAX_MGET_SIZE):
+            _LOG.debug("Feishu input parsed; parsed=%d failed=%d start=%d text_chars=%s",
+                       len(received), failed, start + 1, _char_list(text_chars[start:start + MAX_MGET_SIZE]))
         workspace = Workspace.for_user(self._workspace_root, user.key)
         indices: list[int] = []
         messages = await self._normalizer.finish(received, workspace, budget=self._batch_budget,
@@ -400,6 +426,7 @@ class FeishuPoller:
     async def _collect(self, window: _ScanWindow) -> bool:
         if window.completed:
             return True
+        debug = _LOG.isEnabledFor(logging.DEBUG)
         for _ in range(_MAX_PAGES):
             try:
                 items, token = await self._discovery.search_page(
@@ -409,14 +436,25 @@ class FeishuPoller:
                     raise CliError("cli_page_cycle")
                 page: dict[str, FeishuCandidate] = {}
                 filter_reasons: Counter[_FilterReason] = Counter()
-                for row in items:
-                    hit = _search_hit(row, self._account)
+                returned_chars = [_preview_chars(row) for row in items] if debug else []
+                kept_chars: list[int | None] = []
+                unique_chars: list[int | None] = []
+                for index, row in enumerate(items):
+                    try:
+                        hit = _search_hit(row, self._account)
+                    except CliError as exc:
+                        _LOG.debug("Feishu search hit parse failed; page=%d position=%d returned=%d "
+                                   "returned_chars=%s reason=%s",
+                                   window.pages + 1, index + 1, len(items), _char_list(returned_chars), exc)
+                        raise
                     if isinstance(hit, str):
                         filter_reasons[hit] += 1
                         continue
                     if not window.start <= hit.created_second < window.end:
                         filter_reasons["out_of_window"] += 1
                         continue
+                    if debug:
+                        kept_chars.append(returned_chars[index])
                     mid = hit.message_id
                     previous = page.get(mid) or window.hits.get(mid)
                     if previous is not None and previous != hit:
@@ -424,6 +462,13 @@ class FeishuPoller:
                         raise CliError("cli_conflicting_search_hit")
                     if previous is None and not self._history.feishu_inbound_seen(mid):
                         page[mid] = hit
+                        if debug:
+                            unique_chars.append(returned_chars[index])
+                if debug:
+                    _LOG.debug("Feishu search page; page=%d returned=%d returned_chars=%s "
+                               "after_filter=%d after_filter_chars=%s after_dedupe=%d after_dedupe_chars=%s",
+                               window.pages + 1, len(items), _char_list(returned_chars),
+                               len(kept_chars), _char_list(kept_chars), len(page), _char_list(unique_chars))
             except CliStdoutLimit:
                 if window.page_size == MIN_PAGE_SIZE:
                     self._pause_scan()
@@ -566,7 +611,7 @@ class FeishuPoller:
                     return
                 self._window = _ScanWindow(start, end)
         window = self._window
-        debug = _LOG_SEARCH_WINDOWS and _LOG.isEnabledFor(logging.DEBUG)
+        debug = _LOG.isEnabledFor(logging.DEBUG)
         started = asyncio.get_running_loop().time() if debug else 0.0
         stage, outcome = "search", "failed"
         cli_error = None
@@ -598,17 +643,19 @@ class FeishuPoller:
             raise
         finally:
             if debug:
+                filtered = sum(window.filter_reasons.values())
+                after_filter = window.returned - filtered
                 filter_reasons = ",".join(f"{reason}:{count}" for reason, count in
                                           sorted(window.filter_reasons.items())) or "none"
                 _LOG.debug("Feishu search window; outcome=%s stage=%s start_utc=%s end_utc=%s "
-                           "pages=%d returned=%d filtered=%d duplicates=%d elapsed_ms=%.0f category=%s api_code=%s "
-                           "filter_reasons=%s",
+                           "pages=%d returned=%d filtered=%d duplicates=%d after_filter=%d after_dedupe=%d "
+                           "elapsed_ms=%.0f category=%s api_code=%s reason=%s filter_reasons=%s",
                            outcome, stage, datetime.fromtimestamp(window.start, timezone.utc).isoformat(),
                            datetime.fromtimestamp(window.end, timezone.utc).isoformat(), window.pages,
-                           window.returned, sum(window.filter_reasons.values()), window.duplicates,
+                           window.returned, filtered, window.duplicates, after_filter, after_filter - window.duplicates,
                            (asyncio.get_running_loop().time() - started) * 1000,
                            cli_error.category if cli_error else None, cli_error.api_code if cli_error else None,
-                           filter_reasons)
+                           cli_error, filter_reasons)
 
     async def poll_once(self) -> None:
         async with self._poll_lock:

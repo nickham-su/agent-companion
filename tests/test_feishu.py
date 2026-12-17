@@ -816,11 +816,11 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(starts, [*range(100, 3701, 10), 3730, 3740])
         self.assertEqual(waits, [10] * 360 + [30, 10, 7])
 
-    async def test_search_window_diagnostics_are_off_by_default(self):
+    async def test_search_window_diagnostics_are_quiet_at_info(self):
         clock, runner = [110], _Runner()
         cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
         with (closing(History(":memory:")) as history,
-              self.assertNoLogs("agent_companion.channels.feishu.channel", level="DEBUG")):
+              self.assertNoLogs("agent_companion.channels.feishu.channel", level="INFO")):
             poller = _poller(history, lambda batch: None, cli, _ASR(), clock)
             await poller.poll_once()
         self.assertEqual([argv[3] for argv, _ in runner.calls], [_SEARCH])
@@ -829,33 +829,86 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
         clock, runner = [110], _Runner()
         cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
         peer = _raw("om_diagnostic", 111_000, "text", {"text": "synthetic diagnostic body"})
-        rows = [peer, peer, _raw("om_own", 112_000, "text", {"text": "own"}, sender=_SELF),
-                _raw("om_group", 113_000, "text", {"text": "group"}, chat="oc_group"),
+        rows = [{**peer, **_hit(peer), "display_info": "摘要🙂"},
+                {"meta_data": {"is_p2p_chat": False}, "display_info": "过滤"},
+                {**_hit(peer), "display_info": "重复一次"},
+                {**_hit(_raw("om_own", 112_000, "text", {"text": "own"}, sender=_SELF)), "display_info": ""},
                 _raw("om_outside", 120_000, "text", {"text": "outside"}),
                 _hit(_raw("om_bot", 114_000, "text", {"text": "bot"},
                           sender="cli_synthetic", sender_type="bot")),
                 _raw("om_unsupported", 115_000, "synthetic-private-kind", {"text": "unsupported"})]
         with (closing(History(":memory:")) as history,
-              patch("agent_companion.channels.feishu.channel._LOG_SEARCH_WINDOWS", True),
               self.assertLogs("agent_companion.channels.feishu.channel", level="DEBUG") as logs):
             poller = _poller(history, lambda batch: None, cli, _ASR(), clock)
             await poller.poll_once()
             clock[0] = 120
-            runner.pages[None] = {"items": rows[:2], "has_more": True, "page_token": "synthetic-private-cursor"}
-            runner.pages["synthetic-private-cursor"] = {"items": rows[2:], "has_more": False}
+            runner.pages[None] = {"items": rows[:3], "has_more": True, "page_token": "synthetic-private-cursor"}
+            runner.pages["synthetic-private-cursor"] = {"items": rows[3:], "has_more": False}
             await poller.poll_once()
+        pages = [record.getMessage() for record in logs.records if record.msg.startswith("Feishu search page")]
+        self.assertEqual(len(pages), 3)
+        self.assertIn("returned=0 returned_chars=[] after_filter=0 after_filter_chars=[]", pages[0])
+        self.assertIn("page=1 returned=3 returned_chars=[3,2,4] after_filter=2 after_filter_chars=[3,4] "
+                      "after_dedupe=1 after_dedupe_chars=[3]", pages[1])
+        self.assertIn("page=2 returned=4 returned_chars=[0,null,null,null] "
+                      "after_filter=0 after_filter_chars=[] after_dedupe=0 after_dedupe_chars=[]", pages[2])
         summaries = [record.getMessage() for record in logs.records if record.msg.startswith("Feishu search window")]
         self.assertEqual(len(summaries), 2)
         self.assertIn("outcome=ok stage=record start_utc=1970-01-01T00:01:40+00:00", summaries[0])
         self.assertIn("end_utc=1970-01-01T00:01:50+00:00 pages=1 returned=0 filtered=0 duplicates=0", summaries[0])
+        self.assertIn("after_filter=0 after_dedupe=0", summaries[0])
         self.assertIn("filter_reasons=none", summaries[0])
         self.assertIn("pages=2 returned=7 filtered=5 duplicates=1", summaries[1])
+        self.assertIn("after_filter=2 after_dedupe=1", summaries[1])
         self.assertIn("filter_reasons=bot_sender:1,non_p2p:1,out_of_window:1,same_account:1,unsupported_type:1",
                       summaries[1])
         diagnostics = "\n".join(logs.output)
         self.assertIn("Feishu inbox recorded; source=search accepted=1 discarded=0 deferred=0 users=1", diagnostics)
+        self.assertIn("Feishu input parsed; parsed=1 failed=0 start=1 text_chars=[25]", diagnostics)
         for private in (_SELF, _PEER, _CHAT, "om_diagnostic", "synthetic-private-cursor", "synthetic diagnostic body",
-                        "cli_synthetic", "synthetic-private-kind"):
+                        "cli_synthetic", "synthetic-private-kind", "摘要", "过滤", "重复一次"):
+            self.assertNotIn(private, diagnostics)
+
+    async def test_search_parse_failure_reports_page_lengths_without_exposing_the_hit(self):
+        clock, runner = [110], _Runner()
+        cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
+        hit = _hit(_raw("om_invalid_time", 101_000, "text", {"text": "private"}))
+        hit["meta_data"]["create_time"] = "private-invalid-time"
+        runner.pages[None]["items"] = [{"meta_data": {"is_p2p_chat": False}, "display_info": {"private": 1}},
+                                       {**hit, "display_info": "私密摘要"}]
+        with (closing(History(":memory:")) as history,
+              self.assertLogs("agent_companion.channels.feishu.channel", level="DEBUG") as logs):
+            poller = _poller(history, self.fail, cli, _ASR(), clock)
+            with self.assertRaisesRegex(CliError, "^cli_invalid_search_time$"):
+                await poller.poll_once()
+            self.assertEqual(history.feishu_inbound_window(0), (100, 100))
+        diagnostics = "\n".join(logs.output)
+        self.assertIn("Feishu search hit parse failed; page=1 position=2 returned=2 "
+                      "returned_chars=[null,4] reason=cli_invalid_search_time", diagnostics)
+        for private in (_CHAT, _PEER, "om_invalid_time", "private", "私密摘要"):
+            self.assertNotIn(private, diagnostics)
+
+    async def test_parsed_lengths_keep_failed_positions_and_do_not_repeat_on_overlap(self):
+        clock, runner, received = [110], _Runner(), []
+        cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
+        runner.pages[None]["items"] = [
+            _raw("om_text", 103_000, "text", {"text": "文字🙂"}),
+            _raw("om_missing", 102_000, "text", {}),
+            _raw("om_post", 101_000, "post", {"content": [[{"tag": "text", "text": "富文本内容"}]]}),
+        ]
+        with (closing(History(":memory:")) as history,
+              self.assertLogs("agent_companion.channels.feishu.channel", level="DEBUG") as logs):
+            poller = _poller(history, received.extend, cli, _ASR(), clock)
+            await poller.poll_once()
+            clock[0] += 10
+            await poller.poll_once()
+        self.assertEqual(len(received), 2)
+        diagnostics = "\n".join(logs.output)
+        self.assertIn("kind=text position=2 raw_chars=2 reason=missing_message_content", diagnostics)
+        self.assertIn("Feishu input parsed; parsed=2 failed=1 start=1 text_chars=[5,null,3]", diagnostics)
+        self.assertEqual(diagnostics.count("Feishu input parsed"), 1)
+        self.assertIn("after_filter=3 after_filter_chars=[null,null,null] after_dedupe=0 after_dedupe_chars=[]", diagnostics)
+        for private in (_CHAT, _PEER, "om_missing", "文字", "富文本内容"):
             self.assertNotIn(private, diagnostics)
 
     async def test_search_diagnostics_report_failed_stage_and_safe_cli_classification(self):
@@ -869,7 +922,6 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
 
         cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=reject_details)
         with (closing(History(":memory:")) as history,
-              patch("agent_companion.channels.feishu.channel._LOG_SEARCH_WINDOWS", True),
               self.assertLogs("agent_companion.channels.feishu.channel", level="DEBUG") as logs):
             poller = _poller(history, lambda batch: None, cli, _ASR(), clock)
             with self.assertRaisesRegex(CliError, "^cli_rejected$"):
@@ -879,10 +931,11 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(CliError, "^cli_result_unknown$"):
                 await poller.poll_once()
             self.assertEqual(history.feishu_inbound_window(0), (100, 100))
-        self.assertIn("outcome=failed stage=search", logs.output[0])
-        self.assertIn("category=authorization api_code=99991672", logs.output[0])
-        self.assertIn("outcome=failed stage=details", logs.output[1])
-        self.assertIn("category=api api_code=None", logs.output[1])
+        summaries = [line for line in logs.output if "Feishu search window" in line]
+        self.assertIn("outcome=failed stage=search", summaries[0])
+        self.assertIn("category=authorization api_code=99991672", summaries[0])
+        self.assertIn("outcome=failed stage=details", summaries[1])
+        self.assertIn("category=api api_code=None", summaries[1])
         self.assertNotIn("synthetic private", "\n".join(logs.output))
 
     async def test_idle_single_query_and_overlap_recovers_a_late_hit(self):
