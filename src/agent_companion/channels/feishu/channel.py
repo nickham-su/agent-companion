@@ -464,7 +464,7 @@ class FeishuPoller:
                         page[mid] = hit
                         if debug:
                             unique_chars.append(returned_chars[index])
-                if debug:
+                if debug and items:
                     _LOG.debug("Feishu search page; page=%d returned=%d returned_chars=%s "
                                "after_filter=%d after_filter_chars=%s after_dedupe=%d after_dedupe_chars=%s",
                                window.pages + 1, len(items), _char_list(returned_chars),
@@ -642,7 +642,7 @@ class FeishuPoller:
             outcome = "cancelled"
             raise
         finally:
-            if debug:
+            if debug and (window.returned > 0 or outcome == "failed"):
                 filtered = sum(window.filter_reasons.values())
                 after_filter = window.returned - filtered
                 filter_reasons = ",".join(f"{reason}:{count}" for reason, count in

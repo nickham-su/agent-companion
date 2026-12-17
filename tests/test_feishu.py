@@ -816,17 +816,22 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(starts, [*range(100, 3701, 10), 3730, 3740])
         self.assertEqual(waits, [10] * 360 + [30, 10, 7])
 
-    async def test_search_window_diagnostics_are_quiet_at_info(self):
+    async def test_empty_search_is_silent_at_debug_and_nonempty_search_is_quiet_at_info(self):
         clock, runner = [110], _Runner()
         cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
-        with (closing(History(":memory:")) as history,
-              self.assertNoLogs("agent_companion.channels.feishu.channel", level="INFO")):
+        with closing(History(":memory:")) as history:
             poller = _poller(history, lambda batch: None, cli, _ASR(), clock)
-            await poller.poll_once()
-        self.assertEqual([argv[3] for argv, _ in runner.calls], [_SEARCH])
+            with self.assertNoLogs("agent_companion.channels.feishu.channel", level="DEBUG"):
+                await poller.poll_once()
+            self.assertEqual(history.feishu_inbound_window(0), (100, 110))
+            clock[0] = 120
+            runner.pages[None]["items"] = [{"meta_data": {"is_p2p_chat": False}}]
+            with self.assertNoLogs("agent_companion.channels.feishu.channel", level="INFO"):
+                await poller.poll_once()
+        self.assertEqual([argv[3] for argv, _ in runner.calls], [_SEARCH, _SEARCH])
 
-    async def test_search_diagnostics_distinguish_empty_filtered_duplicate_and_recorded(self):
-        clock, runner = [110], _Runner()
+    async def test_search_diagnostics_distinguish_filtered_duplicate_and_recorded(self):
+        clock, runner = [120], _Runner()
         cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
         peer = _raw("om_diagnostic", 111_000, "text", {"text": "synthetic diagnostic body"})
         rows = [{**peer, **_hit(peer), "display_info": "摘要🙂"},
@@ -840,28 +845,21 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
         with (closing(History(":memory:")) as history,
               self.assertLogs("agent_companion.channels.feishu.channel", level="DEBUG") as logs):
             poller = _poller(history, lambda batch: None, cli, _ASR(), clock)
-            await poller.poll_once()
-            clock[0] = 120
             runner.pages[None] = {"items": rows[:3], "has_more": True, "page_token": "synthetic-private-cursor"}
             runner.pages["synthetic-private-cursor"] = {"items": rows[3:], "has_more": False}
             await poller.poll_once()
         pages = [record.getMessage() for record in logs.records if record.msg.startswith("Feishu search page")]
-        self.assertEqual(len(pages), 3)
-        self.assertIn("returned=0 returned_chars=[] after_filter=0 after_filter_chars=[]", pages[0])
+        self.assertEqual(len(pages), 2)
         self.assertIn("page=1 returned=3 returned_chars=[3,2,4] after_filter=2 after_filter_chars=[3,4] "
-                      "after_dedupe=1 after_dedupe_chars=[3]", pages[1])
+                      "after_dedupe=1 after_dedupe_chars=[3]", pages[0])
         self.assertIn("page=2 returned=4 returned_chars=[0,null,null,null] "
-                      "after_filter=0 after_filter_chars=[] after_dedupe=0 after_dedupe_chars=[]", pages[2])
-        summaries = [record.getMessage() for record in logs.records if record.msg.startswith("Feishu search window")]
-        self.assertEqual(len(summaries), 2)
-        self.assertIn("outcome=ok stage=record start_utc=1970-01-01T00:01:40+00:00", summaries[0])
-        self.assertIn("end_utc=1970-01-01T00:01:50+00:00 pages=1 returned=0 filtered=0 duplicates=0", summaries[0])
-        self.assertIn("after_filter=0 after_dedupe=0", summaries[0])
-        self.assertIn("filter_reasons=none", summaries[0])
-        self.assertIn("pages=2 returned=7 filtered=5 duplicates=1", summaries[1])
-        self.assertIn("after_filter=2 after_dedupe=1", summaries[1])
+                      "after_filter=0 after_filter_chars=[] after_dedupe=0 after_dedupe_chars=[]", pages[1])
+        summary, = [record.getMessage() for record in logs.records if record.msg.startswith("Feishu search window")]
+        self.assertIn("outcome=ok stage=record start_utc=1970-01-01T00:01:40+00:00", summary)
+        self.assertIn("end_utc=1970-01-01T00:02:00+00:00 pages=2 returned=7 filtered=5 duplicates=1", summary)
+        self.assertIn("after_filter=2 after_dedupe=1", summary)
         self.assertIn("filter_reasons=bot_sender:1,non_p2p:1,out_of_window:1,same_account:1,unsupported_type:1",
-                      summaries[1])
+                      summary)
         diagnostics = "\n".join(logs.output)
         self.assertIn("Feishu inbox recorded; source=search accepted=1 discarded=0 deferred=0 users=1", diagnostics)
         self.assertIn("Feishu input parsed; parsed=1 failed=0 start=1 text_chars=[25]", diagnostics)

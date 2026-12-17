@@ -124,11 +124,11 @@ python scripts/build_source_zip.py
 
 每个账号启动后约每 10 秒执行一轮[全局搜索](https://open.feishu.cn/document/server-docs/im-v1/message/search)。连续 1 小时未收到普通私聊文字、成功的语音条转写或有效的实时通话转写时，消息轮询改为每 30 秒一次；收到上述输入后，下一次安排轮询时恢复 10 秒，不打断已开始的等待。来电检测不受影响。搜索用空关键词和一对一私聊、真人发送、固定时间窗口筛选。正常空闲时每轮只有一次搜索。水位回看 120 秒；消息若更晚才被搜索收录，仍可能漏收，没有旧轮询兜底。
 
-排查漏收时，设置 `log_level = "DEBUG"` 并重启，无需改源码。以下接收统计不记录摘要、正文或飞书 ID；其他调试日志可能包含正文，请勿外传。
+排查漏收时，设置 `log_level = "DEBUG"` 并重启。正常查询只在接口返回至少一条消息时打印统计，即使过滤或去重后为零也会打印。查询失败仍记录错误。以下接收统计不记录摘要、正文或飞书 ID；其他调试日志可能包含正文，请勿外传。
 
 - **`Feishu search page`**：每次查询按接口返回顺序列出条数和逐条字符数。例如 `returned=3 returned_chars=[3,2,4] after_filter=2 after_filter_chars=[3,4] after_dedupe=1 after_dedupe_chars=[3]` 表示查到 3 条，中间一条被过滤，最后一条重复。回查再次命中已处理的消息也计为重复。
 - 以上长度按飞书返回的 `display_info` 摘要逐字符计算（含高亮标记，可能截断，**不一定是正文长度**）。`null` 表示没有可用摘要，`0` 表示空字符串。`Feishu search hit parse failed` 会列出出错页的原始条数、逐条摘要长度、失败位置和原因。
-- `Feishu search window`：按 UTC 时间窗口汇总已解析的搜索页。`outcome=ok` 且 `returned=0` 表示搜索成功但没有结果。`filtered` 和 `duplicates` 分别是被过滤和重复的条数。`outcome=failed` 时看 `stage` 和 `reason`。
+- `Feishu search window`：按 UTC 时间窗口汇总已解析的搜索页。`filtered` 和 `duplicates` 分别是被过滤和重复的条数。`outcome=failed` 时看 `stage` 和 `reason`。
 - `Feishu inbox recorded`：`accepted`、`discarded`、`deferred` 分别为入库、跳过、等待重试的条数。
 - `Feishu input parsed`：每个用户的批次解析成功 `parsed` 条、失败 `failed` 条。`text_chars` 按批内时间顺序列出逐条普通文字和富文本的实际字符数，从位置 `start`（从 1 起）开始，图片、语音和解析失败项记为 `null`。解析失败还会输出 `WARNING`：`Feishu input could not be normalized`，含消息类型、批内位置、原始内容长度 `raw_chars`（含 JSON 结构）和失败原因。
 
