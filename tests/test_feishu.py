@@ -985,7 +985,7 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("category=api api_code=None", summaries[1])
         self.assertNotIn("synthetic private", "\n".join(logs.output))
 
-    async def test_idle_single_query_and_overlap_recovers_a_late_hit(self):
+    async def test_idle_single_query_and_ten_minute_overlap_recovers_a_late_hit_once(self):
         clock, runner = [100], _Runner()
         cli = FeishuCLI("lark-cli", ChannelUser(_PEER), timeout=2, runner=runner)
         with closing(History(":memory:")) as history:
@@ -994,18 +994,20 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
 
             poller = _poller(history, accept, cli, _ASR(), clock)
             await poller.poll_once()
-            clock[0] = 220
+            clock[0] = 720
             await poller.poll_once()
             self.assertEqual([argv[3] for argv, _ in runner.calls], [_SEARCH])
-            clock[0] = 250
-            runner.pages[None]["items"] = [_raw("om_late", 131_000, "text", {"text": "迟到"}),
-                                           _raw("om_expired", 99_999, "text", {"text": "旧历史"})]
+            clock[0] = 750
+            # 上轮扫到第 720 秒，本轮从第 120 秒回查；第 151 秒的消息迟到 599 秒。
+            runner.pages[None]["items"] = [_raw("om_late", 151_000, "text", {"text": "迟到"}),
+                                           _raw("om_expired", 119_999, "text", {"text": "回查范围外"}),
+                                           _raw("om_old", 99_999, "text", {"text": "旧历史"})]
             await poller.poll_once()
-            clock[0] = 251
+            clock[0] = 780
             await poller.poll_once()
             self.assertEqual([row.message.content for row in history.tail(_SESSION, 10)], ["迟到"])
             self.assertEqual([argv[3] for argv, _ in runner.calls], [_SEARCH, _SEARCH, _MGET, _SEARCH])
-            self.assertEqual(history.feishu_inbound_window(0), (100, 251))
+            self.assertEqual(history.feishu_inbound_window(0), (100, 780))
 
     async def test_missing_and_mismatched_candidates_recover_after_restart_without_blocking(self):
         clock, requested = [110], []
@@ -1581,8 +1583,8 @@ class FeishuPollingTests(unittest.IsolatedAsyncioTestCase):
                     await poller.poll_once()
                 self.assertEqual(history.feishu_inbound_window(0), (100, through))
                 clock[0] += 10
-            self.assertEqual(queries, [(180, 340, None), (180, 340, "next"), (180, 260, None),
-                                       (260, 340, None), (260, 340, "next"), (260, 300, None), (300, 340, None)])
+            self.assertEqual(queries, [(100, 340, None), (100, 340, "next"), (100, 220, None),
+                                       (220, 340, None), (220, 340, "next"), (220, 280, None), (280, 340, None)])
             self.assertEqual([row.message.content for row in history.tail(_SESSION, 5)], ["200", "265", "315"])
 
     async def test_dense_single_second_backs_off_without_skipping(self):
